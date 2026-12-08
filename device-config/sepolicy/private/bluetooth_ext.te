@@ -1,0 +1,4 @@
+# Least-privilege read access to Pixel Wireless CarPlay and HCI multiplexer properties
+# (init has built-in set/get access; only system_server and bluetooth need runtime read).
+get_prop(system_server, bluetooth_ext_prop)
+get_prop(bluetooth, bluetooth_ext_prop)

@@ -1,0 +1,4670 @@
+From de6a616f494d00f6a4a4e34043a6051a4f5ee53b Mon Sep 17 00:00:00 2001
+From: Author <dev@users.noreply.github.com>
+Date: Tue, 8 Dec 2026 12:00:00 +0000
+Subject: [PATCH] Bluetooth: add native Wireless CarPlay iAP2 and Apple Watch
+ HCI mux
+
+Support simultaneous Wireless CarPlay (iAP2 over RFCOMM SCN 19) and
+Apple Watch BLE transport over a single built-in Bluetooth controller
+without root or disabling any standard Android Bluetooth profiles:
+
+- Reserve RFCOMM SCN 19 for iAP2 (00000000-deca-fade-deca-deafdecacafe),
+  relocate PBAP to SCN 18, and exclude SCN 18/19 from dynamic allocation
+- Prioritize CarPlay/iAP2 UUIDs in SDP Public Browse Group (0x1002)
+- Provide Android 14/15 BluetoothSocket compatibility constructor and
+  hiddenapi entries for fixed-SCN RFCOMM listeners
+- Add on-demand / boot discoverability policy gated on ro.bluetooth.carplay_ext
+  and persist.bluetooth.carplay_disc for authorized CarPlay callers
+- Add HciBackendMux (in-ROM HCI connection-handle multiplexer with LE ACL
+  buffer partitioning, serialized command scheduler, random address & scan
+  coexistence, and 13 host unit tests) exposed via shared H4 socket UUIDs
+  and gated on ro.bluetooth.hci_mux + BLUETOOTH_CONNECT/BLUETOOTH_SCAN
+  + caller package allowlist
+---
+ .../bluetooth/btservice/AdapterService.java   |  161 +-
+ .../BluetoothSocketManagerBinder.java         |   53 +
+ apex/hiddenapi/hiddenapi-unsupported.txt      |   12 +
+ .../android/bluetooth/BluetoothSocket.java    |  109 +-
+ system/bta/rfcomm/bta_rfcomm_scn.cc           |   15 +-
+ system/btif/src/btif_sock.cc                  |   28 +
+ system/btif/src/btif_sock_sdp.cc              |   45 +-
+ system/gd/Android.bp                          |    2 +
+ system/gd/hal/hci_backend_mux.cc              | 2374 +++++++++++++++++
+ system/gd/hal/hci_backend_mux.h               |  277 ++
+ system/gd/hal/hci_backend_mux_test.cc         | 1171 ++++++++
+ system/gd/hal/hci_hal_impl_android.cc         |   11 +
+ system/gd/hal/hci_hal_impl_android.h          |    2 +
+ system/stack/sdp/sdp_server.cc                |   58 +-
+ 14 files changed, 4262 insertions(+), 56 deletions(-)
+ create mode 100644 system/gd/hal/hci_backend_mux.cc
+ create mode 100644 system/gd/hal/hci_backend_mux.h
+ create mode 100644 system/gd/hal/hci_backend_mux_test.cc
+
+diff --git a/android/app/src/com/android/bluetooth/btservice/AdapterService.java b/android/app/src/com/android/bluetooth/btservice/AdapterService.java
+index 8ac1bbf215..e48c250d9c 100644
+--- a/android/app/src/com/android/bluetooth/btservice/AdapterService.java
++++ b/android/app/src/com/android/bluetooth/btservice/AdapterService.java
+@@ -111,6 +111,7 @@ import android.os.Handler;
+ import android.os.IBinder;
+ import android.os.Looper;
+ import android.os.Message;
++import android.os.ParcelFileDescriptor;
+ import android.os.ParcelUuid;
+ import android.os.Parcelable;
+ import android.os.PowerManager;
+@@ -658,7 +659,7 @@ public class AdapterService extends Service {
+                                     && !Flags.onlyStartScanDuringBleOn())
+                             && mRegisteredProfiles.size() == Config.getSupportedProfiles().length
+                             && mRegisteredProfiles.size() == mRunningProfiles.size()) {
+-                        setScanMode(SCAN_MODE_CONNECTABLE, "processProfileServiceStateChanged");
++                        setInitialScanModeForBrEdr("processProfileServiceStateChanged");
+                         refreshBondedDeviceUuids();
+                         mNativeInterface.getAdapterProperty(
+                                 AbstractionLayer.BT_PROPERTY_DYNAMIC_AUDIO_BUFFER);
+@@ -1329,7 +1330,7 @@ public class AdapterService extends Service {
+             // Scanning is always supported, started separately, and is not a profile service.
+             // This will check other profile services.
+             if (supportedProfiles.length == 0) {
+-                setScanMode(SCAN_MODE_CONNECTABLE, "startProfileServices");
++                setInitialScanModeForBrEdr("startProfileServices");
+                 refreshBondedDeviceUuids();
+                 mAdapterState.sendMessage(AdapterState.BREDR_STARTED);
+             } else {
+@@ -1340,7 +1341,7 @@ public class AdapterService extends Service {
+             // just move on to BREDR_STARTED. Note that configuring GATT to NOT supported will cause
+             // adapter initialization failures
+             if (supportedProfiles.length == 1 && supportedProfiles[0] == BluetoothProfile.GATT) {
+-                setScanMode(SCAN_MODE_CONNECTABLE, "startProfileServices");
++                setInitialScanModeForBrEdr("startProfileServices");
+                 refreshBondedDeviceUuids();
+                 mAdapterState.sendMessage(AdapterState.BREDR_STARTED);
+             } else {
+@@ -1608,6 +1609,8 @@ public class AdapterService extends Service {
+         mSdpManager.ifPresent(SdpManager::cleanup);
+         mSdpManager = Optional.empty();
+ 
++        closeBtExtHciClient();
++
+         if (mNativeAvailable) {
+             Log.d(TAG, "cleanup(): Cleaning up adapter native");
+             mNativeInterface.cleanup();
+@@ -4223,6 +4226,158 @@ public class AdapterService extends Service {
+         }
+     }
+ 
++    static final ParcelUuid BT_EXT_IAP2_UUID =
++            ParcelUuid.fromString("00000000-deca-fade-deca-deafdecacafe");
++    static final ParcelUuid BT_EXT_SHARED_HCI_UUID =
++            ParcelUuid.fromString("d5a10001-5741-5443-4848-434900000001");
++    static final ParcelUuid BT_EXT_SHARED_HCI_CLOSE_UUID =
++            ParcelUuid.fromString("d5a10001-5741-5443-4848-434900000002");
++
++    private static boolean isBtExtDebugShellOrRoot(int callingUid) {
++        return SystemProperties.getInt("ro.debuggable", 0) == 1
++                && (callingUid == android.os.Process.SHELL_UID
++                        || callingUid == android.os.Process.ROOT_UID);
++    }
++
++    private boolean isPackageOwnedByUid(int callingUid, String pkg) {
++        final long token = Binder.clearCallingIdentity();
++        try {
++            String[] uidPackages = getPackageManager().getPackagesForUid(callingUid);
++            if (uidPackages == null) {
++                return false;
++            }
++            for (String candidate : uidPackages) {
++                if (pkg.equals(candidate)) {
++                    return true;
++                }
++            }
++            return false;
++        } finally {
++            Binder.restoreCallingIdentity(token);
++        }
++    }
++
++    void closeBtExtHciClient() {
++        if (!mNativeAvailable
++                || !SystemProperties.getBoolean("ro.bluetooth.hci_mux", false)) {
++            return;
++        }
++        int fd =
++                mNativeInterface.createSocketChannel(
++                        BluetoothSocket.TYPE_RFCOMM,
++                        null,
++                        Utils.uuidToByteArray(BT_EXT_SHARED_HCI_CLOSE_UUID),
++                        0,
++                        0,
++                        android.os.Process.myUid(),
++                        0,
++                        "",
++                        0,
++                        0,
++                        0);
++        if (fd >= 0) {
++            try {
++                ParcelFileDescriptor.adoptFd(fd).close();
++            } catch (Exception e) {
++                Log.w(TAG, "Failed to close unexpected fd from closeExtHciClient", e);
++            }
++        }
++    }
++
++    private static boolean isBtExtDiscoverableDisabled(String mode) {
++        return "false".equalsIgnoreCase(mode)
++                || "0".equals(mode)
++                || "never".equalsIgnoreCase(mode)
++                || "off".equalsIgnoreCase(mode);
++    }
++
++    private boolean isBtExtDiscoverableCallerAllowed(
++            int callingUid, AttributionSource source) {
++        if (!SystemProperties.getBoolean("ro.bluetooth.carplay_ext", false)) {
++            return false;
++        }
++        if (isBtExtDebugShellOrRoot(callingUid)) {
++            return true;
++        }
++        String pkg = source != null ? source.getPackageName() : null;
++        return "io.catplay.android".equals(pkg) && isPackageOwnedByUid(callingUid, pkg);
++    }
++
++    boolean isBtExtHciAllowedForCaller(int callingUid, AttributionSource source) {
++        if (!SystemProperties.getBoolean("ro.bluetooth.hci_mux", false)) {
++            return false;
++        }
++        if (isBtExtDebugShellOrRoot(callingUid)) {
++            return true;
++        }
++        String pkg = source != null ? source.getPackageName() : null;
++        if (pkg == null || pkg.isEmpty() || !isPackageOwnedByUid(callingUid, pkg)) {
++            return false;
++        }
++        if ("dev.applewatchandroid.bridge".equals(pkg)
++                || "dev.applewatchandroid.companion.apple_watch_companion".equals(pkg)) {
++            return true;
++        }
++        String extra = SystemProperties.get("persist.bluetooth.hci_mux_pkgs", "");
++        if (!extra.isEmpty()) {
++            for (String allowed : extra.split(",")) {
++                if (pkg.equals(allowed.trim())) {
++                    return true;
++                }
++            }
++        }
++        return false;
++    }
++
++    private static boolean isBtExtBootDiscoverableEnabled() {
++        if (!SystemProperties.getBoolean("ro.bluetooth.carplay_ext", false)) {
++            return false;
++        }
++        String mode =
++                SystemProperties.get("persist.bluetooth.carplay_disc", "on_demand")
++                        .trim();
++        if (isBtExtDiscoverableDisabled(mode)) {
++            return false;
++        }
++        return "true".equalsIgnoreCase(mode)
++                || "1".equals(mode)
++                || "always".equalsIgnoreCase(mode)
++                || "boot".equalsIgnoreCase(mode);
++    }
++
++    private void setInitialScanModeForBrEdr(String from) {
++        if (isBtExtBootDiscoverableEnabled()) {
++            mAdapterProperties.setDiscoverableTimeout(0);
++            setScanMode(SCAN_MODE_CONNECTABLE_DISCOVERABLE, "bt_ext:" + from);
++        } else {
++            setScanMode(SCAN_MODE_CONNECTABLE, from);
++        }
++    }
++
++    void ensureBtExtDiscoverableIfAllowed(
++            int callingUid, AttributionSource source, String reason) {
++        if (!isBtExtDiscoverableCallerAllowed(callingUid, source)) {
++            return;
++        }
++        String mode =
++                SystemProperties.get("persist.bluetooth.carplay_disc", "on_demand")
++                        .trim();
++        if (isBtExtDiscoverableDisabled(mode)) {
++            return;
++        }
++        getHandler()
++                .post(
++                        () -> {
++                            if (getState() == State.ON
++                                    && getScanMode() != SCAN_MODE_CONNECTABLE_DISCOVERABLE) {
++                                mAdapterProperties.setDiscoverableTimeout(0);
++                                setScanMode(
++                                        SCAN_MODE_CONNECTABLE_DISCOVERABLE,
++                                        "bt_ext:" + reason);
++                            }
++                        });
++    }
++
+     int getScanMode() {
+         return mScanMode;
+     }
+diff --git a/android/app/src/com/android/bluetooth/btservice/BluetoothSocketManagerBinder.java b/android/app/src/com/android/bluetooth/btservice/BluetoothSocketManagerBinder.java
+index ae8deb6b69..29fd75868d 100644
+--- a/android/app/src/com/android/bluetooth/btservice/BluetoothSocketManagerBinder.java
++++ b/android/app/src/com/android/bluetooth/btservice/BluetoothSocketManagerBinder.java
+@@ -27,6 +27,7 @@ import android.content.AttributionSource;
+ import android.os.Binder;
+ import android.os.ParcelFileDescriptor;
+ import android.os.ParcelUuid;
++import android.os.SystemProperties;
+ import android.util.Log;
+ 
+ import com.android.bluetooth.BluetoothStatsLog;
+@@ -208,6 +209,50 @@ class BluetoothSocketManagerBinder extends IBluetoothSocketManager.Stub {
+                         + ", from "
+                         + Util.getUidPidString());
+ 
++        if (type == BluetoothSocket.TYPE_RFCOMM
++                && AdapterService.BT_EXT_SHARED_HCI_CLOSE_UUID.equals(uuid)) {
++            throw new SecurityException("Internal HCI close UUID not callable");
++        }
++
++        if (type == BluetoothSocket.TYPE_RFCOMM
++                && AdapterService.BT_EXT_SHARED_HCI_UUID.equals(uuid)
++                && SystemProperties.getBoolean("ro.bluetooth.hci_mux", false)) {
++            if (!Util.enforceScanPermissionForDataDelivery(
++                    mService, source, TAG, "openExtHci")) {
++                throw new SecurityException("BLUETOOTH_SCAN required for HCI channel");
++            }
++            final int callingUid = Binder.getCallingUid();
++            if (!mService.isBtExtHciAllowedForCaller(callingUid, source)) {
++                throw new SecurityException("Caller not allowed to open HCI channel");
++            }
++            Log.i(
++                    TAG,
++                    "bt_hci_ext: opening shared channel from "
++                            + Util.getUidPidString());
++            return marshalFd(
++                    mService.getNative()
++                            .createSocketChannel(
++                                    type,
++                                    serviceName,
++                                    Utils.uuidToByteArray(uuid),
++                                    port,
++                                    flag,
++                                    callingUid,
++                                    0,
++                                    "",
++                                    0,
++                                    0,
++                                    0));
++        }
++
++        if (type == BluetoothSocket.TYPE_RFCOMM
++                && uuid != null
++                && AdapterService.BT_EXT_IAP2_UUID.equals(uuid)
++                && SystemProperties.getBoolean("ro.bluetooth.carplay_ext", false)) {
++            mService.ensureBtExtDiscoverableIfAllowed(
++                    Binder.getCallingUid(), source, "iap2_cafe_listener");
++        }
++
+         return marshalFd(
+                 mService.getNative()
+                         .createSocketChannel(
+@@ -278,6 +323,14 @@ class BluetoothSocketManagerBinder extends IBluetoothSocketManager.Stub {
+                         + ", maximumPacketSize="
+                         + maximumPacketSize);
+ 
++        if (type == BluetoothSocket.TYPE_RFCOMM
++                && (AdapterService.BT_EXT_SHARED_HCI_CLOSE_UUID.equals(uuid)
++                        || (AdapterService.BT_EXT_SHARED_HCI_UUID.equals(uuid)
++                                && SystemProperties.getBoolean(
++                                        "ro.bluetooth.hci_mux", false)))) {
++            throw new SecurityException("HCI channel not allowed via offload");
++        }
++
+         return marshalFd(
+                 mService.getNative()
+                         .createSocketChannel(
+diff --git a/apex/hiddenapi/hiddenapi-unsupported.txt b/apex/hiddenapi/hiddenapi-unsupported.txt
+index 8b349afe97..b0353cedea 100644
+--- a/apex/hiddenapi/hiddenapi-unsupported.txt
++++ b/apex/hiddenapi/hiddenapi-unsupported.txt
+@@ -1,4 +1,13 @@
++Landroid/bluetooth/BluetoothAdapter;->getAttributionSource()Landroid/content/AttributionSource;
++Landroid/bluetooth/BluetoothAdapter;->getBluetoothService()Landroid/bluetooth/IBluetooth;
++Landroid/bluetooth/BluetoothSocket;-><init>(IZZLandroid/bluetooth/BluetoothDevice;ILandroid/os/ParcelUuid;ZZ)V
++Landroid/bluetooth/BluetoothSocket;->accept(I)Landroid/bluetooth/BluetoothSocket;
++Landroid/bluetooth/BluetoothSocket;->bindListen()I
++Landroid/bluetooth/BluetoothSocket;->getPort()I
++Landroid/bluetooth/BluetoothSocket;->setServiceName(Ljava/lang/String;)V
++Landroid/bluetooth/IBluetooth$Stub$Proxy;->getSocketManager()Landroid/bluetooth/IBluetoothSocketManager;
+ Landroid/bluetooth/IBluetooth$Stub;->asInterface(Landroid/os/IBinder;)Landroid/bluetooth/IBluetooth;
++Landroid/bluetooth/IBluetooth;->getSocketManager()Landroid/bluetooth/IBluetoothSocketManager;
+ Landroid/bluetooth/IBluetoothA2dp$Stub;->asInterface(Landroid/os/IBinder;)Landroid/bluetooth/IBluetoothA2dp;
+ Landroid/bluetooth/IBluetoothCallback$Stub;-><init>()V
+ Landroid/bluetooth/IBluetoothGattCallback$Stub;-><init>()V
+@@ -9,4 +18,7 @@ Landroid/bluetooth/IBluetoothManager$Stub$Proxy;-><init>(Landroid/os/IBinder;)V
+ Landroid/bluetooth/IBluetoothManager$Stub;->asInterface(Landroid/os/IBinder;)Landroid/bluetooth/IBluetoothManager;
+ Landroid/bluetooth/IBluetoothManagerCallback$Stub;-><init>()V
+ Landroid/bluetooth/IBluetoothPbap$Stub;->asInterface(Landroid/os/IBinder;)Landroid/bluetooth/IBluetoothPbap;
++Landroid/bluetooth/IBluetoothSocketManager$Stub$Proxy;->createSocketChannel(ILjava/lang/String;Landroid/os/ParcelUuid;IILandroid/content/AttributionSource;)Landroid/os/ParcelFileDescriptor;
++Landroid/bluetooth/IBluetoothSocketManager$Stub;->asInterface(Landroid/os/IBinder;)Landroid/bluetooth/IBluetoothSocketManager;
++Landroid/bluetooth/IBluetoothSocketManager;->createSocketChannel(ILjava/lang/String;Landroid/os/ParcelUuid;IILandroid/content/AttributionSource;)Landroid/os/ParcelFileDescriptor;
+ Landroid/bluetooth/IBluetoothStateChangeCallback$Stub;-><init>()V
+diff --git a/framework/java/android/bluetooth/BluetoothSocket.java b/framework/java/android/bluetooth/BluetoothSocket.java
+index 8c90150b11..ea1408cdd5 100644
+--- a/framework/java/android/bluetooth/BluetoothSocket.java
++++ b/framework/java/android/bluetooth/BluetoothSocket.java
+@@ -205,6 +205,39 @@ public final class BluetoothSocket implements Closeable {
+     /** prevents all native calls after destroyNative() */
+     private volatile SocketState mSocketState;
+ 
++    /**
++     * Compatibility constructor matching the Android 14/15 BluetoothSocket signature used by
++     * Wireless CarPlay / iAP2 fixed-SCN RFCOMM listeners.
++     *
++     * @hide
++     */
++    @SuppressWarnings("deprecation")
++    /*package*/ BluetoothSocket(
++            int type,
++            boolean auth,
++            boolean encrypt,
++            BluetoothDevice device,
++            int port,
++            ParcelUuid uuid,
++            boolean pitm,
++            boolean min16DigitPin) {
++        this(
++                BluetoothAdapter.getDefaultAdapter(),
++                Optional.ofNullable(device),
++                type,
++                auth,
++                encrypt,
++                port,
++                uuid,
++                pitm,
++                min16DigitPin,
++                0,
++                DEFAULT_SOCKET_NAME,
++                0,
++                0,
++                0);
++    }
++
+     /**
+      * Construct a BluetoothSocket.
+      *
+@@ -290,33 +323,21 @@ public final class BluetoothSocket implements Closeable {
+             long hubId,
+             long endpointId,
+             int maximumPacketSize) {
+-        mAdapter = adapter;
+-        mSocketCreationTimeNanos = System.nanoTime();
+-        mType = type;
+-        if (VDBG) Log.d(TAG, "Creating new BluetoothSocket of type: " + type);
+-        mRemoteDevice = Optional.empty(); // Only when this is for BluetoothServerSocket
+-
+-        if (uuid != null) {
+-            mUuid = uuid;
+-        } else {
+-            mUuid = new ParcelUuid(new UUID(0, 0));
+-        }
+-        mAuth = auth;
+-        mAuthPitm = pitm;
+-        mMin16DigitPin = min16DigitPin;
+-        mEncrypt = encrypt;
+-        mPort = port;
+-        mDataPath = dataPath;
+-        mSocketName = socketName;
+-        mHubId = hubId;
+-        mEndpointId = endpointId;
+-        mMaximumPacketSize = maximumPacketSize;
+-
+-        mSocketState = SocketState.INIT;
+-
+-        mInputStream = new BluetoothInputStream(this);
+-        mOutputStream = new BluetoothOutputStream(this);
+-        mSocketCreationLatencyNanos = System.nanoTime() - mSocketCreationTimeNanos;
++        this(
++                adapter,
++                Optional.empty(),
++                type,
++                auth,
++                encrypt,
++                port,
++                uuid,
++                pitm,
++                min16DigitPin,
++                dataPath,
++                socketName,
++                hubId,
++                endpointId,
++                maximumPacketSize);
+     }
+ 
+     /**
+@@ -411,11 +432,43 @@ public final class BluetoothSocket implements Closeable {
+             long hubId,
+             long endpointId,
+             int maximumPacketSize) {
++        this(
++                adapter,
++                Optional.of(device),
++                type,
++                auth,
++                encrypt,
++                port,
++                uuid,
++                pitm,
++                min16DigitPin,
++                dataPath,
++                socketName,
++                hubId,
++                endpointId,
++                maximumPacketSize);
++    }
++
++    private BluetoothSocket(
++            BluetoothAdapter adapter,
++            Optional<BluetoothDevice> remoteDevice,
++            int type,
++            boolean auth,
++            boolean encrypt,
++            int port,
++            ParcelUuid uuid,
++            boolean pitm,
++            boolean min16DigitPin,
++            int dataPath,
++            @NonNull String socketName,
++            long hubId,
++            long endpointId,
++            int maximumPacketSize) {
+         mAdapter = adapter;
+         mSocketCreationTimeNanos = System.nanoTime();
+         mType = type;
+         if (VDBG) Log.d(TAG, "Creating new BluetoothSocket of type: " + type);
+-        mRemoteDevice = Optional.of(device);
++        mRemoteDevice = remoteDevice;
+ 
+         if (uuid != null) {
+             mUuid = uuid;
+diff --git a/system/bta/rfcomm/bta_rfcomm_scn.cc b/system/bta/rfcomm/bta_rfcomm_scn.cc
+index 8ebc9b6c5d..55dc0b9cd0 100644
+--- a/system/bta/rfcomm/bta_rfcomm_scn.cc
++++ b/system/bta/rfcomm/bta_rfcomm_scn.cc
+@@ -24,12 +24,23 @@
+ #include <cstdint>
+ 
+ #include "bta/jv/bta_jv_int.h"      // tBTA_JV_CB
++#include "osi/include/properties.h"
+ #include "stack/include/rfcdefs.h"  // RFCOMM_MAX_SCN
+ 
+ using namespace bluetooth;
+ 
+ extern BtaJvCb bta_jv_cb;
+ 
++namespace {
++constexpr uint8_t kBtExtPbapRelocatedScnIndex = 17;  // RFCOMM SCN 18 (0-based index)
++constexpr uint8_t kBtExtIap2ReservedScnIndex = 18;   // RFCOMM SCN 19 (0-based index)
++
++bool should_skip_dynamic_scn_index(uint8_t index) {
++  return (index == kBtExtIap2ReservedScnIndex || index == kBtExtPbapRelocatedScnIndex) &&
++         osi_property_get_bool("ro.bluetooth.carplay_ext", false);
++}
++}  // namespace
++
+ /*******************************************************************************
+  *
+  * Function         BTA_AllocateSCN
+@@ -43,7 +54,7 @@ uint8_t BTA_AllocateSCN(void) {
+   // SCN can be allocated in the range of [1, RFCOMM_MAX_SCN]
+   // btm_scn uses indexes 0 to RFCOMM_MAX_SCN-1 to track RFC ports
+   for (uint8_t i = bta_jv_cb.scn_search_index; i < RFCOMM_MAX_SCN; ++i) {
+-    if (!bta_jv_cb.scn_in_use[i]) {
++    if (!bta_jv_cb.scn_in_use[i] && !should_skip_dynamic_scn_index(i)) {
+       bta_jv_cb.scn_in_use[i] = true;
+       bta_jv_cb.scn_search_index = (i + 1);
+       log::debug("Allocating scn: {}", i + 1);
+@@ -58,7 +69,7 @@ uint8_t BTA_AllocateSCN(void) {
+   // If there's no empty SCN from scn_search_index to RFCOMM_MAX_SCN
+   // Start from index 1 because index 0 (scn 1) is reserved for HFP
+   for (uint8_t i = 1; i < bta_jv_cb.scn_search_index; ++i) {
+-    if (!bta_jv_cb.scn_in_use[i]) {
++    if (!bta_jv_cb.scn_in_use[i] && !should_skip_dynamic_scn_index(i)) {
+       bta_jv_cb.scn_in_use[i] = true;
+       bta_jv_cb.scn_search_index = (i + 1);
+       log::debug("Allocating scn: {}", i + 1);
+diff --git a/system/btif/src/btif_sock.cc b/system/btif/src/btif_sock.cc
+index a99bd67b1a..d387942669 100644
+--- a/system/btif/src/btif_sock.cc
++++ b/system/btif/src/btif_sock.cc
+@@ -19,6 +19,8 @@
+ #define LOG_TAG "bt_btif_sock"
+ 
+ #include "btif/include/btif_sock.h"
++#include "gd/hal/hci_backend_mux.h"
++#include "osi/include/properties.h"
+ 
+ #include <base/functional/callback.h>
+ #include <bluetooth/log.h>
+@@ -28,6 +30,7 @@
+ #include <com_android_bluetooth_flags.h>
+ #include <hardware/bluetooth.h>
+ #include <hardware/bt_sock.h>
++#include <unistd.h>
+ 
+ #include <atomic>
+ 
+@@ -163,6 +166,31 @@ static BtStatus btsock_listen(btsock_type_t type, const char* service_name,
+   *sock_fd = INVALID_FD;
+   BtStatus status = BtifStatus(SOCKET_ERROR);
+ 
++  static constexpr Uuid kBtExtSharedHciUuid("d5a10001-5741-5443-4848-434900000001");
++  static constexpr Uuid kBtExtSharedHciCloseUuid("d5a10001-5741-5443-4848-434900000002");
++  if (type == BTSOCK_RFCOMM && service_uuid != nullptr &&
++      *service_uuid == kBtExtSharedHciCloseUuid &&
++      osi_property_get_bool("ro.bluetooth.hci_mux", false)) {
++    if (app_uid != static_cast<int>(getuid())) {
++      log::warn("bt_hci_ext: rejected close request from non-bluetooth app_uid={}",
++                app_uid);
++      return BtifStatus(AUTH_REJECTED);
++    }
++    bluetooth::hal::HciBackendMux::CloseActiveClient();
++    log::info("bt_hci_ext: closed active shared H4 client");
++    return BtifStatus(SUCCESS);
++  }
++  if (type == BTSOCK_RFCOMM && service_uuid != nullptr &&
++      *service_uuid == kBtExtSharedHciUuid &&
++      osi_property_get_bool("ro.bluetooth.hci_mux", false)) {
++    if (bluetooth::hal::HciBackendMux::OpenActiveClientFd(sock_fd)) {
++      log::info("bt_hci_ext: opened shared H4 fd for app_uid={}", app_uid);
++      return BtifStatus(SUCCESS);
++    }
++    log::warn("bt_hci_ext: failed to open shared H4 fd (HAL not active)");
++    return BtifStatus(NOT_READY);
++  }
++
+   log::info(
+           "Attempting listen for socket connections for device: {}, type: {}, "
+           "channel: {}, app_uid: {}, data_path: {}, hub_id: {}, endpoint_id: {}, "
+diff --git a/system/btif/src/btif_sock_sdp.cc b/system/btif/src/btif_sock_sdp.cc
+index 7815368b1a..cb4d238baa 100644
+--- a/system/btif/src/btif_sock_sdp.cc
++++ b/system/btif/src/btif_sock_sdp.cc
+@@ -29,6 +29,7 @@
+ #include "bta/pb/bta_pbs_int.h"
+ #include "bta/sys/bta_sys.h"
+ #include "internal_include/bt_target.h"
++#include "osi/include/properties.h"
+ #include "stack/include/bt_types.h"
+ #include "stack/include/bt_uuid16.h"
+ #include "stack/include/sdp_api.h"
+@@ -78,7 +79,20 @@ static const tBTA_OP_FMT bta_ops_obj_fmt[OBEX_PUSH_NUM_FORMATS] = {
+ #endif
+ 
+ #define RESERVED_SCN_PBS 19
++#define RESERVED_SCN_PBS_CARPLAY 18
+ #define RESERVED_SCN_OPS 12
++#define RESERVED_SCN_IAP2_CAFE 19
++
++// Phone-side Wireless CarPlay / iAP2 CAFE UUID (fixed RFCOMM SCN 19 for head units like BMW NBT EVO)
++static constexpr Uuid UUID_IAP2_PHONE_CAFE("00000000-deca-fade-deca-deafdecacafe");
++
++static bool is_bt_ext_enabled() {
++  return osi_property_get_bool("ro.bluetooth.carplay_ext", false);
++}
++
++static int get_pbap_reserved_scn() {
++  return is_bt_ext_enabled() ? RESERVED_SCN_PBS_CARPLAY : RESERVED_SCN_PBS;
++}
+ 
+ #define UUID_MAX_LENGTH 16
+ 
+@@ -441,10 +455,11 @@ static int add_rfc_sdp_by_uuid(const char* name, const Uuid& uuid, const int cha
+ }
+ 
+ bool is_reserved_rfc_channel(const int channel) {
+-  switch (channel) {
+-    case RESERVED_SCN_PBS:
+-    case RESERVED_SCN_OPS:
+-      return true;
++  if (channel == get_pbap_reserved_scn() || channel == RESERVED_SCN_OPS) {
++    return true;
++  }
++  if (is_bt_ext_enabled() && channel == RESERVED_SCN_IAP2_CAFE) {
++    return true;
+   }
+ 
+   return false;
+@@ -452,9 +467,11 @@ bool is_reserved_rfc_channel(const int channel) {
+ 
+ int get_reserved_rfc_channel(const bluetooth::Uuid& uuid) {
+   if (uuid == UUID_PBAP_PSE) {
+-    return RESERVED_SCN_PBS;
++    return get_pbap_reserved_scn();
+   } else if (uuid == UUID_OBEX_OBJECT_PUSH) {
+     return RESERVED_SCN_OPS;
++  } else if (is_bt_ext_enabled() && uuid == UUID_IAP2_PHONE_CAFE) {
++    return RESERVED_SCN_IAP2_CAFE;
+   }
+ 
+   return -1;
+@@ -465,18 +482,12 @@ int get_reserved_rfc_channel(const bluetooth::Uuid& uuid) {
+ // upon the |channel| passed in.
+ int add_rfc_sdp_rec(const char* name, Uuid uuid, const int channel) {
+   if (uuid.IsEmpty()) {
+-    switch (channel) {
+-      case RESERVED_SCN_PBS:  // PBAP Reserved port
+-        uuid = UUID_PBAP_PSE;
+-        break;
+-
+-      case RESERVED_SCN_OPS:
+-        uuid = UUID_OBEX_OBJECT_PUSH;
+-        break;
+-
+-      default:
+-        uuid = UUID_SPP;
+-        break;
++    if (channel == get_pbap_reserved_scn()) {
++      uuid = UUID_PBAP_PSE;
++    } else if (channel == RESERVED_SCN_OPS) {
++      uuid = UUID_OBEX_OBJECT_PUSH;
++    } else {
++      uuid = UUID_SPP;
+     }
+   }
+ 
+diff --git a/system/gd/Android.bp b/system/gd/Android.bp
+index 12338c2a8a..cb201f1850 100644
+--- a/system/gd/Android.bp
++++ b/system/gd/Android.bp
+@@ -94,6 +94,7 @@ cc_defaults {
+         "common/stop_watch.cc",
+         "common/utils.cc",
+         "common/watchdog.cc",
++        "hal/hci_backend_mux.cc",
+         "hal/link_clocker.cc",
+         "hal/snoop_logger.cc",
+         "hal/snoop_logger_file.cc",
+@@ -475,6 +476,7 @@ cc_test {
+         "common/sync_map_count_test.cc",
+         "common/watchdog_test.cc",
+         "crypto_toolbox/crypto_toolbox_test.cc",
++        "hal/hci_backend_mux_test.cc",
+         "hal/hci_hal_fake.cc",
+         "hal/snoop_logger_socket_test.cc",
+         "hal/snoop_logger_socket_thread_test.cc",
+diff --git a/system/gd/hal/hci_backend_mux.cc b/system/gd/hal/hci_backend_mux.cc
+new file mode 100644
+index 0000000000..81bae4862c
+--- /dev/null
++++ b/system/gd/hal/hci_backend_mux.cc
+@@ -0,0 +1,2374 @@
++/*
++ * Copyright (C) 2026 The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++#include "hal/hci_backend_mux.h"
++
++#include <bluetooth/log.h>
++#include <errno.h>
++#include <fcntl.h>
++#include <poll.h>
++#include <sys/socket.h>
++#include <unistd.h>
++
++#include <algorithm>
++#include <cstring>
++
++namespace bluetooth::hal {
++
++namespace {
++
++constexpr uint8_t kH4Command = 0x01;
++constexpr uint8_t kH4Acl = 0x02;
++constexpr uint8_t kH4Event = 0x04;
++
++// Standard Bluetooth HCI Command Opcodes
++constexpr uint16_t kOpDisconnect = 0x0406;
++constexpr uint16_t kOpReadRemoteVersionInfo = 0x041D;
++constexpr uint16_t kOpSetEventMask = 0x0C01;
++constexpr uint16_t kOpReset = 0x0C03;
++constexpr uint16_t kOpReadBufferSize = 0x1005;
++constexpr uint16_t kOpReadBdAddr = 0x1009;
++constexpr uint16_t kOpReadRssi = 0x1405;
++constexpr uint16_t kOpLeSetEventMask = 0x2001;
++constexpr uint16_t kOpLeReadBufferSizeV1 = 0x2002;
++constexpr uint16_t kOpLeReadLocalSupportedFeatures = 0x2003;
++constexpr uint16_t kOpLeSetRandomAddress = 0x2005;
++constexpr uint16_t kOpLeSetAdvParams = 0x2006;
++constexpr uint16_t kOpLeSetAdvData = 0x2008;
++constexpr uint16_t kOpLeSetScanRspData = 0x2009;
++constexpr uint16_t kOpLeSetAdvEnable = 0x200A;
++constexpr uint16_t kOpLeSetScanParams = 0x200B;
++constexpr uint16_t kOpLeSetScanEnable = 0x200C;
++constexpr uint16_t kOpLeCreateConnection = 0x200D;
++constexpr uint16_t kOpLeCreateConnectionCancel = 0x200E;
++constexpr uint16_t kOpLeConnectionUpdate = 0x2013;
++constexpr uint16_t kOpLeReadRemoteFeatures = 0x2016;
++constexpr uint16_t kOpLeStartEncryption = 0x2019;
++constexpr uint16_t kOpLeRemoteConnParamReqReply = 0x2020;
++constexpr uint16_t kOpLeRemoteConnParamReqNegReply = 0x2021;
++constexpr uint16_t kOpLeSetDataLength = 0x2022;
++constexpr uint16_t kOpLeWriteSuggestedDefaultDataLength = 0x2024;
++constexpr uint16_t kOpLeReadMaxDataLength = 0x202F;
++constexpr uint16_t kOpLeSetDefaultPhy = 0x2031;
++constexpr uint16_t kOpLeSetPhy = 0x2032;
++constexpr uint16_t kOpLeSetExtScanParams = 0x2041;
++constexpr uint16_t kOpLeSetExtScanEnable = 0x2042;
++constexpr uint16_t kOpLeExtCreateConnection = 0x2043;
++constexpr uint16_t kOpLeReadBufferSizeV2 = 0x2060;
++
++// Standard Bluetooth HCI Event Codes
++constexpr uint8_t kEvtConnectionComplete = 0x03;
++constexpr uint8_t kEvtDisconnectionComplete = 0x05;
++constexpr uint8_t kEvtEncryptionChangeV1 = 0x08;
++constexpr uint8_t kEvtReadRemoteVersionComplete = 0x0C;
++constexpr uint8_t kEvtCommandComplete = 0x0E;
++constexpr uint8_t kEvtCommandStatus = 0x0F;
++constexpr uint8_t kEvtHardwareError = 0x10;
++constexpr uint8_t kEvtNumberOfCompletedPackets = 0x13;
++constexpr uint8_t kEvtSyncConnectionComplete = 0x2C;
++constexpr uint8_t kEvtEncryptionKeyRefreshComplete = 0x30;
++constexpr uint8_t kEvtLeMeta = 0x3E;
++constexpr uint8_t kEvtEncryptionChangeV2 = 0x59;
++
++// LE Meta Subevent Codes
++constexpr uint8_t kLeSubConnComplete = 0x01;
++constexpr uint8_t kLeSubAdvReport = 0x02;
++constexpr uint8_t kLeSubConnUpdateComplete = 0x03;
++constexpr uint8_t kLeSubReadRemoteFeaturesComplete = 0x04;
++constexpr uint8_t kLeSubLtkRequest = 0x05;
++constexpr uint8_t kLeSubRemoteConnParamReq = 0x06;
++constexpr uint8_t kLeSubDataLengthChange = 0x07;
++constexpr uint8_t kLeSubEnhancedConnComplete = 0x0A;
++constexpr uint8_t kLeSubPhyUpdateComplete = 0x0C;
++constexpr uint8_t kLeSubExtAdvReport = 0x0D;
++constexpr uint8_t kLeSubScanTimeout = 0x11;
++constexpr uint8_t kLeSubChannelSelectionAlg = 0x14;
++constexpr uint8_t kLeSubEnhancedConnCompleteV2 = 0x29;
++
++// HCI Error Codes
++constexpr uint8_t kErrSuccess = 0x00;
++constexpr uint8_t kErrUnknownCommand = 0x01;
++constexpr uint8_t kErrUnknownConnection = 0x02;
++constexpr uint8_t kErrCommandDisallowed = 0x0C;
++constexpr uint8_t kErrInvalidParams = 0x12;
++
++constexpr size_t kMaxWatchTxQueueSize = 512;
++constexpr size_t kMaxWatchQueuedCmds = 8;
++constexpr size_t kMaxWatchAclPayload = 4096;
++constexpr int kWatchSocketBufBytes = 256 * 1024;
++constexpr uint8_t kMaxNumCompletedPacketsHandles = 63;
++
++std::mutex g_active_mux_mu;
++std::weak_ptr<HciBackendMux> g_active_mux;
++HciBackendMux* g_active_mux_raw = nullptr;
++
++bool SetNonBlocking(int fd) {
++  int flags = fcntl(fd, F_GETFL, 0);
++  if (flags < 0) {
++    return false;
++  }
++  return fcntl(fd, F_SETFL, flags | O_NONBLOCK) == 0;
++}
++
++bool IsHandleGatedWatchOpcode(uint16_t opcode, bool* is_async) {
++  switch (opcode) {
++    case kOpDisconnect:
++    case kOpReadRemoteVersionInfo:
++    case kOpLeConnectionUpdate:
++    case kOpLeReadRemoteFeatures:
++    case kOpLeStartEncryption:
++    case kOpLeSetPhy:
++      *is_async = true;
++      return true;
++    case kOpReadRssi:
++    case kOpLeRemoteConnParamReqReply:
++    case kOpLeRemoteConnParamReqNegReply:
++    case kOpLeSetDataLength:
++      *is_async = false;
++      return true;
++    default:
++      return false;
++  }
++}
++
++bool IsLegacyLeOpcode(uint16_t opcode, bool* is_async) {
++  switch (opcode) {
++    case kOpLeSetAdvParams:
++    case kOpLeSetAdvData:
++    case kOpLeSetScanRspData:
++    case kOpLeSetAdvEnable:
++    case kOpLeSetScanParams:
++    case kOpLeSetScanEnable:
++      *is_async = false;
++      return true;
++    case kOpLeCreateConnection:
++      *is_async = true;
++      return true;
++    default:
++      return false;
++  }
++}
++
++size_t Popcount8(uint8_t value) {
++  size_t count = 0;
++  while (value != 0) {
++    count += (value & 1u);
++    value >>= 1;
++  }
++  return count;
++}
++
++}  // namespace
++
++class HciBackendMux::CallbackBridge : public HciBackendCallbacks {
++public:
++  explicit CallbackBridge(std::weak_ptr<HciBackendMux> owner)
++      : owner_(std::move(owner)) {}
++
++  void initializationComplete() override {
++    if (auto mux = owner_.lock()) {
++      mux->OnRealInitComplete();
++    }
++  }
++
++  void hciEventReceived(const std::vector<uint8_t>& packet) override {
++    if (auto mux = owner_.lock()) {
++      mux->OnRealHciEvent(packet);
++    }
++  }
++
++  void aclDataReceived(const std::vector<uint8_t>& packet) override {
++    if (auto mux = owner_.lock()) {
++      mux->OnRealAclData(packet);
++    }
++  }
++
++  void scoDataReceived(const std::vector<uint8_t>& packet) override {
++    if (auto mux = owner_.lock()) {
++      mux->OnRealScoData(packet);
++    }
++  }
++
++  void isoDataReceived(const std::vector<uint8_t>& packet) override {
++    if (auto mux = owner_.lock()) {
++      mux->OnRealIsoData(packet);
++    }
++  }
++
++private:
++  std::weak_ptr<HciBackendMux> owner_;
++};
++
++std::shared_ptr<HciBackendMux> HciBackendMux::Wrap(
++        std::shared_ptr<HciBackend> real_backend, bool register_as_active) {
++  auto mux = std::make_shared<HciBackendMux>(std::move(real_backend));
++  mux->register_as_active_on_init_ = register_as_active;
++  return mux;
++}
++
++bool HciBackendMux::OpenActiveClientFd(int* out_fd) {
++  if (out_fd == nullptr) {
++    return false;
++  }
++  *out_fd = -1;
++  std::shared_ptr<HciBackendMux> mux;
++  {
++    std::lock_guard<std::mutex> lock(g_active_mux_mu);
++    mux = g_active_mux.lock();
++  }
++  if (!mux) {
++    log::warn("hci_mux: OpenActiveClientFd rejected (no active HCI backend)");
++    return false;
++  }
++  return mux->OpenClientFd(out_fd);
++}
++
++void HciBackendMux::CloseActiveClient() {
++  std::shared_ptr<HciBackendMux> mux;
++  {
++    std::lock_guard<std::mutex> lock(g_active_mux_mu);
++    mux = g_active_mux.lock();
++  }
++  if (mux) {
++    mux->CloseClient();
++  }
++}
++
++HciBackendMux::HciBackendMux(std::shared_ptr<HciBackend> real_backend)
++    : real_backend_(std::move(real_backend)) {
++  if (pipe2(wake_pipe_, O_CLOEXEC | O_NONBLOCK) != 0) {
++    log::error("hci_mux: failed to create wakeup pipe: {}", strerror(errno));
++    wake_pipe_[0] = -1;
++    wake_pipe_[1] = -1;
++  }
++}
++
++HciBackendMux::~HciBackendMux() {
++  Shutdown();
++  if (wake_pipe_[0] >= 0) {
++    close(wake_pipe_[0]);
++    wake_pipe_[0] = -1;
++  }
++  if (wake_pipe_[1] >= 0) {
++    close(wake_pipe_[1]);
++    wake_pipe_[1] = -1;
++  }
++}
++
++void HciBackendMux::Shutdown() {
++  {
++    std::lock_guard<std::mutex> lock(mu_);
++    if (registered_as_active_) {
++      std::lock_guard<std::mutex> active_lock(g_active_mux_mu);
++      auto active = g_active_mux.lock();
++      if (active.get() == this || g_active_mux_raw == this) {
++        g_active_mux.reset();
++        g_active_mux_raw = nullptr;
++      }
++      registered_as_active_ = false;
++    }
++    stop_requested_ = true;
++    initialized_ = false;
++    stock_callbacks_.reset();
++    watch_client_attached_ = false;
++    close_watch_requested_ = false;
++    real_tx_queue_.clear();
++    watch_tx_queue_.clear();
++    if (pending_new_watch_fd_ >= 0) {
++      close(pending_new_watch_fd_);
++      pending_new_watch_fd_ = -1;
++      has_pending_new_watch_fd_ = false;
++    }
++  }
++  WakeIoThread();
++  if (io_thread_.joinable() && io_thread_.get_id() != std::this_thread::get_id()) {
++    io_thread_.join();
++  }
++  {
++    std::lock_guard<std::mutex> lock(mu_);
++    io_thread_started_ = false;
++  }
++  {
++    std::lock_guard<std::mutex> tx_lock(hal_tx_mu_);
++    real_backend_.reset();
++  }
++}
++
++void HciBackendMux::initialize(std::shared_ptr<HciBackendCallbacks> callbacks) {
++  std::shared_ptr<HciBackend> backend;
++  {
++    std::lock_guard<std::mutex> lock(mu_);
++    if (stop_requested_) {
++      return;
++    }
++    stock_callbacks_ = std::move(callbacks);
++  }
++  {
++    std::lock_guard<std::mutex> tx_lock(hal_tx_mu_);
++    backend = real_backend_;
++  }
++  if (!backend) {
++    return;
++  }
++  callback_bridge_ = std::make_shared<CallbackBridge>(weak_from_this());
++  backend->initialize(callback_bridge_);
++}
++
++bool HciBackendMux::OpenClientFd(int* out_fd) {
++  if (out_fd == nullptr) {
++    return false;
++  }
++  *out_fd = -1;
++  if (wake_pipe_[0] < 0 || wake_pipe_[1] < 0) {
++    return false;
++  }
++
++  int fds[2] = {-1, -1};
++  if (socketpair(AF_LOCAL, SOCK_STREAM | SOCK_CLOEXEC, 0, fds) != 0) {
++    log::error("hci_mux: socketpair failed: {}", strerror(errno));
++    return false;
++  }
++  if (!SetNonBlocking(fds[0])) {
++    close(fds[0]);
++    close(fds[1]);
++    return false;
++  }
++  int buf_sz = kWatchSocketBufBytes;
++  (void)setsockopt(fds[0], SOL_SOCKET, SO_SNDBUF, &buf_sz, sizeof(buf_sz));
++  (void)setsockopt(fds[0], SOL_SOCKET, SO_RCVBUF, &buf_sz, sizeof(buf_sz));
++  (void)setsockopt(fds[1], SOL_SOCKET, SO_SNDBUF, &buf_sz, sizeof(buf_sz));
++  (void)setsockopt(fds[1], SOL_SOCKET, SO_RCVBUF, &buf_sz, sizeof(buf_sz));
++
++  {
++    std::lock_guard<std::mutex> lock(mu_);
++    if (stop_requested_ || !initialized_ || io_thread_failed_) {
++      close(fds[0]);
++      close(fds[1]);
++      return false;
++    }
++    if (pending_new_watch_fd_ >= 0) {
++      close(pending_new_watch_fd_);
++    }
++    pending_new_watch_fd_ = fds[0];
++    has_pending_new_watch_fd_ = true;
++    close_watch_requested_ = false;
++    watch_client_attached_ = true;
++    StartIoThreadLocked();
++  }
++  WakeIoThread();
++  *out_fd = fds[1];
++  log::info("hci_mux: opened shared H4 client channel");
++  return true;
++}
++
++void HciBackendMux::CloseClient() {
++  OutboundWork work;
++  {
++    std::lock_guard<std::mutex> lock(mu_);
++    if (stop_requested_) {
++      return;
++    }
++    if (pending_new_watch_fd_ >= 0) {
++      close(pending_new_watch_fd_);
++      pending_new_watch_fd_ = -1;
++      has_pending_new_watch_fd_ = false;
++    }
++    bool had_state = watch_client_attached_ || !watch_conn_handles_.empty() ||
++                     watch_scan_enabled_ || watch_connect_pending_;
++    watch_client_attached_ = false;
++    close_watch_requested_ = true;
++    watch_tx_queue_.clear();
++    if (had_state) {
++      CleanupWatchStateLocked(/*notify_watch=*/false, &work, /*queue_async_hal_tx=*/true);
++    }
++    work.wake_io_thread = true;
++  }
++  log::info("hci_mux: CloseClient requested; revoked Watch H4 session");
++  ExecuteOutbound(std::move(work), /*allow_direct_hal_tx=*/false);
++}
++
++void HciBackendMux::StartIoThreadLocked() {
++  if (io_thread_started_ || stop_requested_ || io_thread_failed_) {
++    return;
++  }
++  if (wake_pipe_[0] < 0 || wake_pipe_[1] < 0) {
++    return;
++  }
++  if (io_thread_.joinable()) {
++    return;
++  }
++  io_thread_started_ = true;
++  io_thread_ = std::thread([this]() { IoThreadLoop(); });
++}
++
++void HciBackendMux::WakeIoThread() {
++  if (wake_pipe_[1] >= 0) {
++    uint8_t byte = 1;
++    ssize_t ignored = write(wake_pipe_[1], &byte, 1);
++    (void)ignored;
++  }
++}
++
++void HciBackendMux::DrainRealTxQueue() {
++  while (true) {
++    RealTxItem item;
++    {
++      std::lock_guard<std::mutex> lock(mu_);
++      if (stop_requested_ || real_tx_queue_.empty()) {
++        break;
++      }
++      item = std::move(real_tx_queue_.front());
++      real_tx_queue_.pop_front();
++    }
++    std::lock_guard<std::mutex> tx_lock(hal_tx_mu_);
++    if (!real_backend_) {
++      break;
++    }
++    if (item.type == RealTxItem::Type::kCmd) {
++      real_backend_->sendHciCommand(item.packet);
++    } else {
++      real_backend_->sendAclData(item.packet);
++    }
++  }
++}
++
++void HciBackendMux::IoThreadLoop() {
++  int active_fd = -1;
++  uint8_t read_buf[4096];
++
++  while (true) {
++    OutboundWork swap_work;
++    {
++      std::lock_guard<std::mutex> lock(mu_);
++      if (stop_requested_) {
++        break;
++      }
++      if (close_watch_requested_) {
++        close_watch_requested_ = false;
++        if (active_fd >= 0) {
++          close(active_fd);
++          active_fd = -1;
++        }
++        watch_rx_buf_.clear();
++        watch_tx_queue_.clear();
++      }
++      if (has_pending_new_watch_fd_) {
++        if (active_fd >= 0) {
++          close(active_fd);
++          active_fd = -1;
++          watch_rx_buf_.clear();
++          watch_tx_queue_.clear();
++          CleanupWatchStateLocked(/*notify_watch=*/false, &swap_work,
++                                  /*queue_async_hal_tx=*/true);
++        }
++        active_fd = pending_new_watch_fd_;
++        pending_new_watch_fd_ = -1;
++        has_pending_new_watch_fd_ = false;
++        watch_client_attached_ = (active_fd >= 0);
++      }
++    }
++    ExecuteOutbound(std::move(swap_work), /*allow_direct_hal_tx=*/false);
++    DrainRealTxQueue();
++
++    bool has_tx = false;
++    bool has_more_work = false;
++    {
++      std::lock_guard<std::mutex> lock(mu_);
++      if (stop_requested_) {
++        break;
++      }
++      if (!real_tx_queue_.empty() || has_pending_new_watch_fd_ || close_watch_requested_) {
++        has_more_work = true;
++      }
++      has_tx = (active_fd >= 0 && !watch_tx_queue_.empty());
++    }
++    if (has_more_work) {
++      continue;
++    }
++
++    struct pollfd pfds[2];
++    nfds_t nfds = 1;
++    pfds[0].fd = wake_pipe_[0];
++    pfds[0].events = POLLIN;
++    pfds[0].revents = 0;
++
++    if (active_fd >= 0) {
++      pfds[1].fd = active_fd;
++      pfds[1].events = static_cast<short>(POLLIN | (has_tx ? POLLOUT : 0));
++      pfds[1].revents = 0;
++      nfds = 2;
++    }
++
++    int rc = poll(pfds, nfds, -1);
++    if (rc < 0) {
++      if (errno == EINTR) {
++        continue;
++      }
++      log::error("hci_mux: poll error: {}", strerror(errno));
++      break;
++    }
++
++    if (pfds[0].revents & POLLIN) {
++      uint8_t drain[64];
++      while (read(wake_pipe_[0], drain, sizeof(drain)) > 0) {
++      }
++    }
++
++    // Drain any queued HAL TX items promptly upon wakeup before handling socket I/O.
++    DrainRealTxQueue();
++
++    if (nfds == 2 && active_fd >= 0) {
++      bool disconnect = false;
++      {
++        std::lock_guard<std::mutex> lock(mu_);
++        if (stop_requested_ || close_watch_requested_) {
++          close_watch_requested_ = false;
++          close(active_fd);
++          active_fd = -1;
++          watch_rx_buf_.clear();
++          watch_tx_queue_.clear();
++          continue;
++        }
++      }
++
++      if (pfds[1].revents & (POLLERR | POLLNVAL)) {
++        disconnect = true;
++      }
++
++      if (!disconnect && (pfds[1].revents & POLLIN)) {
++        while (true) {
++          ssize_t n = recv(active_fd, read_buf, sizeof(read_buf), MSG_DONTWAIT);
++          if (n > 0) {
++            if (!ProcessWatchRxBytes(read_buf, static_cast<size_t>(n))) {
++              disconnect = true;
++              break;
++            }
++          } else if (n == 0) {
++            disconnect = true;
++            break;
++          } else {
++            if (errno == EAGAIN || errno == EWOULDBLOCK) {
++              break;
++            }
++            if (errno == EINTR) {
++              continue;
++            }
++            disconnect = true;
++            break;
++          }
++        }
++      }
++
++      if (!disconnect && (pfds[1].revents & POLLOUT)) {
++        while (true) {
++          std::vector<uint8_t> chunk;
++          size_t offset = 0;
++          {
++            std::lock_guard<std::mutex> lock(mu_);
++            if (watch_tx_queue_.empty() || has_pending_new_watch_fd_ || close_watch_requested_ ||
++                stop_requested_) {
++              break;
++            }
++            watch_tx_queue_.front().in_flight = true;
++            chunk = watch_tx_queue_.front().bytes;
++            offset = watch_tx_queue_.front().offset;
++          }
++          if (offset >= chunk.size()) {
++            std::lock_guard<std::mutex> lock(mu_);
++            if (!watch_tx_queue_.empty() && watch_tx_queue_.front().in_flight) {
++              watch_tx_queue_.pop_front();
++            }
++            continue;
++          }
++          ssize_t n = send(active_fd, chunk.data() + offset, chunk.size() - offset,
++                           MSG_NOSIGNAL | MSG_DONTWAIT);
++          if (n > 0) {
++            std::lock_guard<std::mutex> lock(mu_);
++            if (!watch_tx_queue_.empty() && watch_tx_queue_.front().in_flight) {
++              watch_tx_queue_.front().offset += static_cast<size_t>(n);
++              watch_tx_queue_.front().in_flight = false;
++              if (watch_tx_queue_.front().offset >= watch_tx_queue_.front().bytes.size()) {
++                watch_tx_queue_.pop_front();
++              }
++            }
++          } else if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
++            std::lock_guard<std::mutex> lock(mu_);
++            if (!watch_tx_queue_.empty() && watch_tx_queue_.front().in_flight) {
++              watch_tx_queue_.front().in_flight = false;
++            }
++            break;
++          } else if (n < 0 && errno == EINTR) {
++            continue;
++          } else {
++            {
++              std::lock_guard<std::mutex> lock(mu_);
++              if (!watch_tx_queue_.empty() && watch_tx_queue_.front().in_flight) {
++                watch_tx_queue_.front().in_flight = false;
++              }
++            }
++            disconnect = true;
++            break;
++          }
++        }
++      }
++
++      if (!disconnect && (pfds[1].revents & POLLHUP)) {
++        disconnect = true;
++      }
++
++      if (disconnect) {
++        close(active_fd);
++        active_fd = -1;
++        OnWatchDisconnected();
++      }
++    }
++  }
++
++  if (active_fd >= 0) {
++    close(active_fd);
++    active_fd = -1;
++  }
++
++  bool unexpected_exit = false;
++  OutboundWork exit_work;
++  {
++    std::lock_guard<std::mutex> lock(mu_);
++    unexpected_exit = !stop_requested_;
++    if (unexpected_exit) {
++      io_thread_started_ = false;
++      io_thread_failed_ = true;
++      watch_rx_buf_.clear();
++      watch_tx_queue_.clear();
++      watch_client_attached_ = false;
++      close_watch_requested_ = false;
++      if (pending_new_watch_fd_ >= 0) {
++        close(pending_new_watch_fd_);
++        pending_new_watch_fd_ = -1;
++        has_pending_new_watch_fd_ = false;
++      }
++      CleanupWatchStateLocked(/*notify_watch=*/false, &exit_work, /*queue_async_hal_tx=*/true);
++    }
++  }
++  if (unexpected_exit) {
++    DrainRealTxQueue();
++  }
++}
++
++bool HciBackendMux::ProcessWatchRxBytes(const uint8_t* data, size_t len) {
++  watch_rx_buf_.insert(watch_rx_buf_.end(), data, data + len);
++
++  size_t consumed = 0;
++  while (consumed < watch_rx_buf_.size()) {
++    const uint8_t* p = watch_rx_buf_.data() + consumed;
++    size_t avail = watch_rx_buf_.size() - consumed;
++    uint8_t h4_type = p[0];
++
++    if (h4_type == kH4Command) {
++      if (avail < 4) {
++        break;
++      }
++      size_t param_len = p[3];
++      size_t frame_len = 4 + param_len;
++      if (avail < frame_len) {
++        break;
++      }
++      std::vector<uint8_t> cmd(p + 1, p + frame_len);
++      consumed += frame_len;
++      HandleWatchCommand(cmd);
++    } else if (h4_type == kH4Acl) {
++      if (avail < 5) {
++        break;
++      }
++      size_t data_len = static_cast<size_t>(p[3]) | (static_cast<size_t>(p[4]) << 8);
++      if (data_len > kMaxWatchAclPayload) {
++        log::warn("hci_mux: dropping Watch client with oversized ACL len={}", data_len);
++        return false;
++      }
++      size_t frame_len = 5 + data_len;
++      if (avail < frame_len) {
++        break;
++      }
++      std::vector<uint8_t> acl(p + 1, p + frame_len);
++      consumed += frame_len;
++      if (!HandleWatchAcl(acl)) {
++        return false;
++      }
++    } else {
++      log::warn("hci_mux: invalid Watch H4 packet type=0x{:02x}", h4_type);
++      return false;
++    }
++  }
++
++  if (consumed > 0) {
++    watch_rx_buf_.erase(watch_rx_buf_.begin(), watch_rx_buf_.begin() + consumed);
++  }
++  return true;
++}
++
++void HciBackendMux::OnWatchDisconnected() {
++  OutboundWork work;
++  {
++    std::lock_guard<std::mutex> lock(mu_);
++    watch_rx_buf_.clear();
++    watch_tx_queue_.clear();
++    if (!has_pending_new_watch_fd_) {
++      watch_client_attached_ = false;
++    }
++    CleanupWatchStateLocked(/*notify_watch=*/false, &work, /*queue_async_hal_tx=*/true);
++  }
++  log::info("hci_mux: shared H4 client disconnected; cleaned up Watch state");
++  ExecuteOutbound(std::move(work), /*allow_direct_hal_tx=*/false);
++}
++
++void HciBackendMux::ExecuteOutbound(OutboundWork&& work, bool allow_direct_hal_tx) {
++  std::shared_ptr<HciBackendCallbacks> cb;
++  if (!work.stock_events.empty() || !work.stock_acls.empty() || !work.stock_scos.empty() ||
++      !work.stock_isos.empty()) {
++    std::lock_guard<std::mutex> lock(mu_);
++    cb = stock_callbacks_;
++  }
++
++  if (allow_direct_hal_tx && !work.direct_real_cmds.empty()) {
++    std::lock_guard<std::mutex> tx_lock(hal_tx_mu_);
++    if (real_backend_) {
++      for (const auto& cmd : work.direct_real_cmds) {
++        real_backend_->sendHciCommand(cmd);
++      }
++    }
++  }
++
++  if (cb) {
++    for (const auto& evt : work.stock_events) {
++      cb->hciEventReceived(evt);
++    }
++    for (const auto& acl : work.stock_acls) {
++      cb->aclDataReceived(acl);
++    }
++    for (const auto& sco : work.stock_scos) {
++      cb->scoDataReceived(sco);
++    }
++    for (const auto& iso : work.stock_isos) {
++      cb->isoDataReceived(iso);
++    }
++  }
++  if (work.wake_io_thread) {
++    WakeIoThread();
++  }
++}
++
++void HciBackendMux::QueueRealTxLocked(RealTxItem::Type type, std::vector<uint8_t> packet,
++                                               OutboundWork* work) {
++  if (stop_requested_) {
++    return;
++  }
++  real_tx_queue_.push_back({type, std::move(packet)});
++  StartIoThreadLocked();
++  work->wake_io_thread = true;
++}
++
++void HciBackendMux::QueueWatchPacketLocked(uint8_t h4_type,
++                                                    const std::vector<uint8_t>& payload,
++                                                    bool is_adv_report, OutboundWork* work) {
++  if (!watch_client_attached_) {
++    return;
++  }
++  if (watch_tx_queue_.size() >= kMaxWatchTxQueueSize) {
++    if (is_adv_report) {
++      return;
++    }
++    auto it = std::find_if(watch_tx_queue_.begin(), watch_tx_queue_.end(),
++                           [](const WatchTxFrame& f) {
++                             return f.is_adv_report && !f.in_flight && f.offset == 0;
++                           });
++    if (it != watch_tx_queue_.end()) {
++      watch_tx_queue_.erase(it);
++    } else {
++      log::warn(
++              "hci_mux: Watch TX queue saturated with non-evictable packets "
++              "(type=0x{:02x}); disconnecting Watch client",
++              h4_type);
++      watch_client_attached_ = false;
++      close_watch_requested_ = true;
++      watch_tx_queue_.clear();
++      CleanupWatchStateLocked(/*notify_watch=*/false, work, /*queue_async_hal_tx=*/true);
++      work->wake_io_thread = true;
++      return;
++    }
++  }
++  WatchTxFrame frame;
++  frame.bytes.reserve(1 + payload.size());
++  frame.bytes.push_back(h4_type);
++  frame.bytes.insert(frame.bytes.end(), payload.begin(), payload.end());
++  frame.is_adv_report = is_adv_report;
++  watch_tx_queue_.push_back(std::move(frame));
++  work->wake_io_thread = true;
++}
++
++size_t HciBackendMux::CountWatchQueuedCmdsLocked() const {
++  size_t count = 0;
++  for (const auto& cmd : cmd_queue_) {
++    if (cmd.owner == CmdOwner::kWatch) {
++      ++count;
++    }
++  }
++  return count;
++}
++
++void HciBackendMux::ReleaseWatchAclInflightForHandleLocked(uint16_t handle) {
++  auto it = watch_acl_inflight_.find(handle);
++  if (it != watch_acl_inflight_.end()) {
++    watch_acl_inflight_total_ =
++            (watch_acl_inflight_total_ >= it->second) ? (watch_acl_inflight_total_ - it->second) : 0;
++    watch_acl_inflight_.erase(it);
++  }
++}
++
++HciBackendMux::PendingCmd HciBackendMux::MakePendingCmd(
++        CmdOwner owner, uint16_t opcode, std::vector<uint8_t> packet, InternalTag tag,
++        uint16_t target_handle) {
++  PendingCmd cmd;
++  cmd.owner = owner;
++  cmd.opcode = opcode;
++  cmd.intended_scan_enable =
++          (opcode == kOpLeSetExtScanEnable && packet.size() >= 4 && packet[3] != 0);
++  cmd.packet = std::move(packet);
++  cmd.tag = tag;
++  cmd.target_handle = target_handle;
++  cmd.is_watch_origin = (owner == CmdOwner::kWatch);
++  return cmd;
++}
++
++bool HciBackendMux::ValidateWatchExtCreateConnection(const std::vector<uint8_t>& cmd) {
++  if (cmd.size() < 13) {
++    return false;
++  }
++  // Initiator_Filter_Policy (cmd[3]) must be 0x00 (direct peer address only; never Filter Accept
++  // List 0x01).
++  if (cmd[3] != 0x00) {
++    return false;
++  }
++  // Own_Address_Type (cmd[4]) must be 0x00 or 0x01 (never Resolving List 0x02/0x03).
++  if (cmd[4] > 0x01) {
++    return false;
++  }
++  uint8_t initiating_phys = cmd[12];
++  if (initiating_phys == 0 || (initiating_phys & ~0x07u) != 0) {
++    return false;
++  }
++  size_t expected_len = 13u + Popcount8(initiating_phys & 0x07u) * 16u;
++  return cmd.size() == expected_len;
++}
++
++bool HciBackendMux::ValidateWatchExtScanParams(const std::vector<uint8_t>& cmd) {
++  if (cmd.size() < 6) {
++    return false;
++  }
++  // Own_Address_Type (cmd[3]) must be 0x00 or 0x01 (no Resolving List).
++  if (cmd[3] > 0x01) {
++    return false;
++  }
++  // Scanning_Filter_Policy (cmd[4]) must be 0x00 (basic unfiltered).
++  if (cmd[4] != 0x00) {
++    return false;
++  }
++  // Scanning_PHYs (cmd[5]): bit 0 = LE 1M, bit 2 = LE Coded.
++  uint8_t scanning_phys = cmd[5];
++  if (scanning_phys == 0 || (scanning_phys & ~0x05u) != 0) {
++    return false;
++  }
++  size_t expected_len = 6u + Popcount8(scanning_phys & 0x05u) * 5u;
++  return cmd.size() == expected_len;
++}
++
++void HciBackendMux::EnqueueCmdLocked(PendingCmd cmd, OutboundWork* work,
++                                              bool queue_async_hal_tx) {
++  if (cmd.packet.size() < 3 || cmd.opcode == 0x0000) {
++    log::warn("hci_mux: refused to enqueue malformed HCI command len={} op=0x{:04x}",
++              cmd.packet.size(), cmd.opcode);
++    return;
++  }
++  cmd_queue_.push_back(std::move(cmd));
++  PumpNextCmdLocked(work, queue_async_hal_tx);
++}
++
++void HciBackendMux::EnqueueCmdBundleLocked(std::vector<PendingCmd> bundle,
++                                                    OutboundWork* work, bool queue_async_hal_tx,
++                                                    bool is_watch_origin) {
++  if (bundle.empty()) {
++    return;
++  }
++  uint64_t bid = (bundle.size() > 1) ? next_bundle_id_++ : 0;
++  for (auto& cmd : bundle) {
++    if (cmd.packet.size() < 3 || cmd.opcode == 0x0000) {
++      log::warn("hci_mux: skipped malformed bundled HCI command len={} op=0x{:04x}",
++                cmd.packet.size(), cmd.opcode);
++      continue;
++    }
++    cmd.bundle_id = bid;
++    cmd.is_watch_origin = is_watch_origin;
++    cmd_queue_.push_back(std::move(cmd));
++  }
++  PumpNextCmdLocked(work, queue_async_hal_tx);
++}
++
++void HciBackendMux::PumpNextCmdLocked(OutboundWork* work, bool queue_async_hal_tx) {
++  while (inflight_owner_ == CmdOwner::kNone && !cmd_queue_.empty()) {
++    auto chosen = cmd_queue_.begin();
++
++    if (active_bundle_id_ != 0) {
++      auto bundle_it = std::find_if(cmd_queue_.begin(), cmd_queue_.end(),
++                                    [this](const PendingCmd& c) {
++                                      return c.bundle_id == active_bundle_id_;
++                                    });
++      if (bundle_it != cmd_queue_.end()) {
++        chosen = bundle_it;
++      } else {
++        active_bundle_id_ = 0;
++      }
++    }
++
++    if (active_bundle_id_ == 0) {
++      // Prioritize Stock / non-Watch-origin Internal commands ahead of standalone or unstarted
++      // Watch-origin commands so Stock BT can never starve behind Watch traffic.
++      if (chosen->owner == CmdOwner::kWatch || chosen->is_watch_origin) {
++        auto prio_it = std::find_if(cmd_queue_.begin(), cmd_queue_.end(),
++                                    [](const PendingCmd& c) {
++                                      return c.owner != CmdOwner::kWatch && !c.is_watch_origin;
++                                    });
++        if (prio_it != cmd_queue_.end()) {
++          chosen = prio_it;
++        }
++      }
++      if (chosen->bundle_id != 0) {
++        active_bundle_id_ = chosen->bundle_id;
++      }
++    }
++
++    PendingCmd next = std::move(*chosen);
++    cmd_queue_.erase(chosen);
++
++    if (next.owner == CmdOwner::kInternal && next.tag == InternalTag::kResumeScanAfterCmd) {
++      if (!(stock_scan_enabled_ || watch_scan_enabled_) || scan_paused_for_watch_connect_) {
++        real_scan_enabled_ = false;
++        continue;
++      }
++      real_scan_enabled_ = true;
++    }
++
++    inflight_owner_ = next.owner;
++    inflight_opcode_ = next.opcode;
++    inflight_tag_ = next.tag;
++    inflight_target_handle_ = next.target_handle;
++    inflight_intended_scan_enable_ = next.intended_scan_enable;
++    if (queue_async_hal_tx) {
++      QueueRealTxLocked(RealTxItem::Type::kCmd, std::move(next.packet), work);
++    } else {
++      work->direct_real_cmds.push_back(std::move(next.packet));
++    }
++  }
++}
++
++void HciBackendMux::sendHciCommand(const std::vector<uint8_t>& command) {
++  OutboundWork work;
++  {
++    std::lock_guard<std::mutex> lock(mu_);
++    if (stop_requested_) {
++      return;
++    }
++    if (command.size() < 3) {
++      log::warn("hci_mux: dropping malformed Stock HCI command len={}", command.size());
++      return;
++    }
++    uint16_t opcode = ReadLe16(command, 0);
++    if (opcode == 0x0000) {
++      log::warn("hci_mux: dropping Stock HCI command with opcode 0x0000");
++      return;
++    }
++
++    if (opcode == kOpReset) {
++      stock_has_random_addr_ = false;
++      stock_random_addr_dirty_ = false;
++      watch_has_random_addr_ = false;
++      controller_has_watch_addr_ = false;
++      stock_scan_enabled_ = false;
++      watch_scan_enabled_ = false;
++      real_scan_enabled_ = false;
++      scan_paused_for_watch_connect_ = false;
++      watch_modified_scan_params_ = false;
++      stock_scan_params_dirty_ = false;
++      stock_connect_pending_ = false;
++      stock_connect_suspended_ = false;
++      awaiting_internal_stock_cancel_evt_ = false;
++      stock_cancelled_during_defer_ = false;
++      watch_connect_pending_ = false;
++      watch_connect_waiting_cleanup_evt_ = false;
++      deferred_watch_connect_cmd_.clear();
++      watch_conn_handles_.clear();
++      watch_cleanup_disconnect_handles_.clear();
++      watch_acl_inflight_.clear();
++      watch_acl_inflight_total_ = 0;
++      real_acl_pkt_len_ = 0;
++      real_acl_num_pkts_ = 0;
++      real_sco_pkt_len_ = 0;
++      real_sco_num_pkts_ = 0;
++      real_le_pkt_len_ = 0;
++      real_le_num_pkts_ = 0;
++      watch_le_num_pkts_ = 0;
++      le_using_shared_acl_buffer_ = false;
++
++      // Flush queued Watch and Internal commands so stale commands never run after HCI_Reset.
++      cmd_queue_.erase(
++              std::remove_if(cmd_queue_.begin(), cmd_queue_.end(),
++                             [](const PendingCmd& c) { return c.owner != CmdOwner::kStock; }),
++              cmd_queue_.end());
++      if (inflight_owner_ != CmdOwner::kStock) {
++        active_bundle_id_ = 0;
++      }
++
++      EnqueueCmdLocked(MakePendingCmd(CmdOwner::kStock, opcode, command), &work,
++                       /*queue_async_hal_tx=*/false);
++    } else if (opcode == kOpLeSetRandomAddress && command.size() >= 9) {
++      std::memcpy(stock_random_addr_.data(), command.data() + 3, 6);
++      stock_has_random_addr_ = true;
++      if (watch_connect_pending_ || awaiting_internal_stock_cancel_evt_) {
++        stock_random_addr_dirty_ = true;
++        work.stock_events.push_back(BuildCommandComplete(opcode, kErrSuccess));
++      } else if (real_scan_enabled_) {
++        stock_random_addr_dirty_ = false;
++        controller_has_watch_addr_ = false;
++        EnqueueCmdBundleLocked(
++                {
++                        MakePendingCmd(CmdOwner::kInternal, kOpLeSetExtScanEnable,
++                                       BuildLeSetExtScanEnable(false),
++                                       InternalTag::kPauseScanForCmd),
++                        MakePendingCmd(CmdOwner::kStock, opcode, command),
++                        MakePendingCmd(CmdOwner::kInternal, kOpLeSetExtScanEnable,
++                                       BuildLeSetExtScanEnable(true),
++                                       InternalTag::kResumeScanAfterCmd),
++                },
++                &work, /*queue_async_hal_tx=*/false, /*is_watch_origin=*/false);
++      } else {
++        stock_random_addr_dirty_ = false;
++        controller_has_watch_addr_ = false;
++        EnqueueCmdLocked(MakePendingCmd(CmdOwner::kStock, opcode, command), &work,
++                         /*queue_async_hal_tx=*/false);
++      }
++    } else if (opcode == kOpLeSetExtScanParams) {
++      controller_uses_extended_le_ = true;
++      stock_last_scan_params_ = command;
++      watch_modified_scan_params_ = false;
++      if (watch_connect_pending_ || awaiting_internal_stock_cancel_evt_) {
++        stock_scan_params_dirty_ = true;
++        work.stock_events.push_back(BuildCommandComplete(opcode, kErrSuccess));
++      } else if (real_scan_enabled_) {
++        stock_scan_params_dirty_ = false;
++        EnqueueCmdBundleLocked(
++                {
++                        MakePendingCmd(CmdOwner::kInternal, kOpLeSetExtScanEnable,
++                                       BuildLeSetExtScanEnable(false),
++                                       InternalTag::kPauseScanForCmd),
++                        MakePendingCmd(CmdOwner::kStock, opcode, command),
++                        MakePendingCmd(CmdOwner::kInternal, kOpLeSetExtScanEnable,
++                                       BuildLeSetExtScanEnable(true),
++                                       InternalTag::kResumeScanAfterCmd),
++                },
++                &work, /*queue_async_hal_tx=*/false, /*is_watch_origin=*/false);
++      } else {
++        stock_scan_params_dirty_ = false;
++        EnqueueCmdLocked(MakePendingCmd(CmdOwner::kStock, opcode, command), &work,
++                         /*queue_async_hal_tx=*/false);
++      }
++    } else if (opcode == kOpLeSetExtScanEnable && command.size() >= 4) {
++      controller_uses_extended_le_ = true;
++      bool enable = (command[3] != 0);
++      stock_scan_enabled_ = enable;
++      if (enable) {
++        stock_last_scan_enable_ = command;
++      }
++      if (watch_connect_pending_ || scan_paused_for_watch_connect_ ||
++          awaiting_internal_stock_cancel_evt_) {
++        work.stock_events.push_back(BuildCommandComplete(opcode, kErrSuccess));
++      } else {
++        bool want_real_scan = (stock_scan_enabled_ || watch_scan_enabled_);
++        if (want_real_scan == real_scan_enabled_) {
++          work.stock_events.push_back(BuildCommandComplete(opcode, kErrSuccess));
++        } else {
++          real_scan_enabled_ = want_real_scan;
++          EnqueueCmdLocked(MakePendingCmd(CmdOwner::kStock, opcode, command), &work,
++                           /*queue_async_hal_tx=*/false);
++        }
++      }
++    } else if (opcode == kOpLeExtCreateConnection || opcode == kOpLeCreateConnection) {
++      if (opcode == kOpLeExtCreateConnection) {
++        controller_uses_extended_le_ = true;
++      }
++      stock_last_create_conn_cmd_ = command;
++      stock_connect_pending_ = true;
++      if (watch_connect_pending_ || awaiting_internal_stock_cancel_evt_) {
++        stock_connect_suspended_ = true;
++        work.stock_events.push_back(BuildCommandStatus(opcode, kErrSuccess));
++      } else {
++        stock_connect_suspended_ = false;
++        EnqueueCmdLocked(MakePendingCmd(CmdOwner::kStock, opcode, command), &work,
++                         /*queue_async_hal_tx=*/false);
++      }
++    } else if (opcode == kOpLeCreateConnectionCancel) {
++      if (stock_connect_suspended_) {
++        if (awaiting_internal_stock_cancel_evt_) {
++          stock_cancelled_during_defer_ = true;
++        }
++        stock_connect_pending_ = false;
++        stock_connect_suspended_ = false;
++        work.stock_events.push_back(BuildCommandComplete(opcode, kErrSuccess));
++        work.stock_events.push_back(BuildSyntheticLeEnhancedConnCompleteCancel());
++      } else if (watch_connect_pending_ && !stock_connect_pending_) {
++        work.stock_events.push_back(BuildCommandComplete(opcode, kErrCommandDisallowed));
++      } else {
++        EnqueueCmdLocked(MakePendingCmd(CmdOwner::kStock, opcode, command), &work,
++                         /*queue_async_hal_tx=*/false);
++      }
++    } else {
++      if (opcode == kOpLeReadBufferSizeV2) {
++        controller_uses_extended_le_ = true;
++      }
++      EnqueueCmdLocked(MakePendingCmd(CmdOwner::kStock, opcode, command), &work,
++                       /*queue_async_hal_tx=*/false);
++    }
++  }
++  ExecuteOutbound(std::move(work), /*allow_direct_hal_tx=*/true);
++}
++
++void HciBackendMux::sendAclData(const std::vector<uint8_t>& packet) {
++  std::lock_guard<std::mutex> tx_lock(hal_tx_mu_);
++  if (real_backend_) {
++    real_backend_->sendAclData(packet);
++  }
++}
++
++void HciBackendMux::sendScoData(const std::vector<uint8_t>& packet) {
++  std::lock_guard<std::mutex> tx_lock(hal_tx_mu_);
++  if (real_backend_) {
++    real_backend_->sendScoData(packet);
++  }
++}
++
++void HciBackendMux::sendIsoData(const std::vector<uint8_t>& packet) {
++  std::lock_guard<std::mutex> tx_lock(hal_tx_mu_);
++  if (real_backend_) {
++    real_backend_->sendIsoData(packet);
++  }
++}
++
++void HciBackendMux::HandleWatchCommand(const std::vector<uint8_t>& cmd) {
++  OutboundWork work;
++  {
++    std::lock_guard<std::mutex> lock(mu_);
++    if (stop_requested_ || !watch_client_attached_) {
++      return;
++    }
++    if (cmd.size() < 3) {
++      return;
++    }
++    uint16_t opcode = ReadLe16(cmd, 0);
++    if (opcode == 0x0000) {
++      QueueWatchPacketLocked(kH4Event, BuildCommandComplete(opcode, kErrInvalidParams),
++                             /*is_adv_report=*/false, &work);
++    }
++    // 1. Virtualized global setup commands (never reset or perturb Stock BT).
++    else if (opcode == kOpReset) {
++      CleanupWatchStateLocked(/*notify_watch=*/false, &work, /*queue_async_hal_tx=*/true);
++      watch_has_random_addr_ = false;
++      QueueWatchPacketLocked(kH4Event, BuildCommandComplete(opcode, kErrSuccess),
++                             /*is_adv_report=*/false, &work);
++    } else if (opcode == kOpSetEventMask || opcode == kOpLeSetEventMask ||
++               opcode == kOpLeWriteSuggestedDefaultDataLength || opcode == kOpLeSetDefaultPhy) {
++      QueueWatchPacketLocked(kH4Event, BuildCommandComplete(opcode, kErrSuccess),
++                             /*is_adv_report=*/false, &work);
++    }
++    // 2. Partitioned buffer sizes & cached controller info (never synthesize fake credits).
++    else if (opcode == kOpLeReadBufferSizeV1) {
++      uint16_t pkt_len = watch_le_num_pkts_ > 0 ? real_le_pkt_len_ : 0;
++      std::vector<uint8_t> extra = {
++              static_cast<uint8_t>(pkt_len & 0xFF),
++              static_cast<uint8_t>((pkt_len >> 8) & 0xFF),
++              watch_le_num_pkts_,
++      };
++      QueueWatchPacketLocked(kH4Event, BuildCommandComplete(opcode, kErrSuccess, extra),
++                             /*is_adv_report=*/false, &work);
++    } else if (opcode == kOpLeReadBufferSizeV2) {
++      uint16_t pkt_len = watch_le_num_pkts_ > 0 ? real_le_pkt_len_ : 0;
++      std::vector<uint8_t> extra = {
++              static_cast<uint8_t>(pkt_len & 0xFF),
++              static_cast<uint8_t>((pkt_len >> 8) & 0xFF),
++              watch_le_num_pkts_,
++              0x00,
++              0x00,
++              0x00,
++      };
++      QueueWatchPacketLocked(kH4Event, BuildCommandComplete(opcode, kErrSuccess, extra),
++                             /*is_adv_report=*/false, &work);
++    } else if (opcode == kOpReadBufferSize) {
++      uint16_t watch_acl_pkts = watch_le_num_pkts_;
++      std::vector<uint8_t> extra = {
++              static_cast<uint8_t>(real_acl_pkt_len_ & 0xFF),
++              static_cast<uint8_t>((real_acl_pkt_len_ >> 8) & 0xFF),
++              real_sco_pkt_len_,
++              static_cast<uint8_t>(watch_acl_pkts & 0xFF),
++              static_cast<uint8_t>((watch_acl_pkts >> 8) & 0xFF),
++              static_cast<uint8_t>(real_sco_num_pkts_ & 0xFF),
++              static_cast<uint8_t>((real_sco_num_pkts_ >> 8) & 0xFF),
++      };
++      QueueWatchPacketLocked(kH4Event, BuildCommandComplete(opcode, kErrSuccess, extra),
++                             /*is_adv_report=*/false, &work);
++    } else if (opcode == kOpReadBdAddr) {
++      if (has_bd_addr_) {
++        std::vector<uint8_t> extra(bd_addr_.begin(), bd_addr_.end());
++        QueueWatchPacketLocked(kH4Event, BuildCommandComplete(opcode, kErrSuccess, extra),
++                               /*is_adv_report=*/false, &work);
++      } else if (CountWatchQueuedCmdsLocked() >= kMaxWatchQueuedCmds) {
++        QueueWatchPacketLocked(kH4Event, BuildCommandStatus(opcode, kErrCommandDisallowed),
++                               /*is_adv_report=*/false, &work);
++      } else {
++        EnqueueCmdLocked(MakePendingCmd(CmdOwner::kWatch, opcode, cmd), &work,
++                         /*queue_async_hal_tx=*/true);
++      }
++    } else if (opcode == kOpLeReadLocalSupportedFeatures || opcode == kOpLeReadMaxDataLength) {
++      if (CountWatchQueuedCmdsLocked() >= kMaxWatchQueuedCmds) {
++        QueueWatchPacketLocked(kH4Event, BuildCommandStatus(opcode, kErrCommandDisallowed),
++                               /*is_adv_report=*/false, &work);
++      } else {
++        EnqueueCmdLocked(MakePendingCmd(CmdOwner::kWatch, opcode, cmd), &work,
++                         /*queue_async_hal_tx=*/true);
++      }
++    }
++    // 3. Shadowed random address (applied atomically during Watch connect window).
++    else if (opcode == kOpLeSetRandomAddress) {
++      if (cmd.size() < 9) {
++        QueueWatchPacketLocked(kH4Event, BuildCommandComplete(opcode, kErrInvalidParams),
++                               /*is_adv_report=*/false, &work);
++      } else {
++        std::memcpy(watch_random_addr_.data(), cmd.data() + 3, 6);
++        watch_has_random_addr_ = true;
++        QueueWatchPacketLocked(kH4Event, BuildCommandComplete(opcode, kErrSuccess),
++                               /*is_adv_report=*/false, &work);
++      }
++    }
++    // 4. Reject Legacy LE scan/adv/connect in BT 5 Extended LE mode (Core Spec Vol 4 Part E 3.1.1)
++    //    so HalTransportSession cleanly switches to Extended LE (0x2041/0x2042/0x2043).
++    else if (bool legacy_async = false;
++             controller_uses_extended_le_ && IsLegacyLeOpcode(opcode, &legacy_async)) {
++      if (legacy_async) {
++        QueueWatchPacketLocked(kH4Event, BuildCommandStatus(opcode, kErrCommandDisallowed),
++                               /*is_adv_report=*/false, &work);
++      } else {
++        QueueWatchPacketLocked(kH4Event, BuildCommandComplete(opcode, kErrCommandDisallowed),
++                               /*is_adv_report=*/false, &work);
++      }
++    }
++    // 5. Multiplexed Extended LE Scan Parameters (0x2041) & Enable (0x2042).
++    else if (opcode == kOpLeSetExtScanParams) {
++      if (!ValidateWatchExtScanParams(cmd)) {
++        QueueWatchPacketLocked(kH4Event, BuildCommandComplete(opcode, kErrInvalidParams),
++                               /*is_adv_report=*/false, &work);
++      } else if (watch_connect_pending_ || awaiting_internal_stock_cancel_evt_) {
++        QueueWatchPacketLocked(kH4Event, BuildCommandComplete(opcode, kErrCommandDisallowed),
++                               /*is_adv_report=*/false, &work);
++      } else if (stock_scan_enabled_) {
++        // Never overwrite Stock's active scan parameters while Stock is scanning.
++        QueueWatchPacketLocked(kH4Event, BuildCommandComplete(opcode, kErrSuccess),
++                               /*is_adv_report=*/false, &work);
++      } else if (CountWatchQueuedCmdsLocked() >= kMaxWatchQueuedCmds) {
++        QueueWatchPacketLocked(kH4Event, BuildCommandStatus(opcode, kErrCommandDisallowed),
++                               /*is_adv_report=*/false, &work);
++      } else {
++        std::vector<PendingCmd> bundle;
++        if (real_scan_enabled_) {
++          bundle.push_back(MakePendingCmd(CmdOwner::kInternal, kOpLeSetExtScanEnable,
++                                          BuildLeSetExtScanEnable(false),
++                                          InternalTag::kPauseScanForCmd));
++        }
++        if (!stock_has_random_addr_ && watch_has_random_addr_ && !controller_has_watch_addr_) {
++          controller_has_watch_addr_ = true;
++          bundle.push_back(MakePendingCmd(CmdOwner::kInternal, kOpLeSetRandomAddress,
++                                          BuildLeSetRandomAddress(watch_random_addr_),
++                                          InternalTag::kSetWatchRandomAddr));
++        }
++        bundle.push_back(MakePendingCmd(CmdOwner::kWatch, opcode, cmd));
++        if (real_scan_enabled_) {
++          bundle.push_back(MakePendingCmd(CmdOwner::kInternal, kOpLeSetExtScanEnable,
++                                          BuildLeSetExtScanEnable(true),
++                                          InternalTag::kResumeScanAfterCmd));
++        }
++        watch_modified_scan_params_ = true;
++        EnqueueCmdBundleLocked(std::move(bundle), &work, /*queue_async_hal_tx=*/true,
++                               /*is_watch_origin=*/true);
++      }
++    } else if (opcode == kOpLeSetExtScanEnable) {
++      if (cmd.size() != 9 || cmd[3] > 0x01) {
++        QueueWatchPacketLocked(kH4Event, BuildCommandComplete(opcode, kErrInvalidParams),
++                               /*is_adv_report=*/false, &work);
++      } else {
++        bool enable = (cmd[3] != 0);
++        bool want_real_scan = (stock_scan_enabled_ || enable) && !scan_paused_for_watch_connect_ &&
++                              !watch_connect_pending_ && !awaiting_internal_stock_cancel_evt_;
++        if (want_real_scan != real_scan_enabled_ &&
++            CountWatchQueuedCmdsLocked() >= kMaxWatchQueuedCmds) {
++          QueueWatchPacketLocked(kH4Event, BuildCommandStatus(opcode, kErrCommandDisallowed),
++                                 /*is_adv_report=*/false, &work);
++        } else {
++          watch_scan_enabled_ = enable;
++          if (want_real_scan == real_scan_enabled_) {
++            if (!enable && stock_scan_enabled_ && watch_modified_scan_params_ &&
++                !stock_last_scan_params_.empty() && real_scan_enabled_) {
++              watch_modified_scan_params_ = false;
++              std::vector<uint8_t> resume_cmd =
++                      stock_last_scan_enable_.empty() ? BuildLeSetExtScanEnable(true)
++                                                      : stock_last_scan_enable_;
++              EnqueueCmdBundleLocked(
++                      {
++                              MakePendingCmd(CmdOwner::kInternal, kOpLeSetExtScanEnable,
++                                             BuildLeSetExtScanEnable(false),
++                                             InternalTag::kPauseScanForCmd),
++                              MakePendingCmd(CmdOwner::kInternal, kOpLeSetExtScanParams,
++                                             stock_last_scan_params_,
++                                             InternalTag::kRestoreStockScanParams),
++                              MakePendingCmd(CmdOwner::kInternal, kOpLeSetExtScanEnable,
++                                             std::move(resume_cmd),
++                                             InternalTag::kResumeScanAfterCmd),
++                      },
++                      &work, /*queue_async_hal_tx=*/true, /*is_watch_origin=*/false);
++            }
++            QueueWatchPacketLocked(kH4Event, BuildCommandComplete(opcode, kErrSuccess),
++                                   /*is_adv_report=*/false, &work);
++          } else {
++            real_scan_enabled_ = want_real_scan;
++            std::vector<PendingCmd> bundle;
++            if (want_real_scan && !stock_has_random_addr_ && watch_has_random_addr_ &&
++                !controller_has_watch_addr_) {
++              controller_has_watch_addr_ = true;
++              bundle.push_back(MakePendingCmd(CmdOwner::kInternal, kOpLeSetRandomAddress,
++                                              BuildLeSetRandomAddress(watch_random_addr_),
++                                              InternalTag::kSetWatchRandomAddr));
++            }
++            // Sanitize Filter_Duplicates=0, Duration=0, Period=0 so Watch can never cause
++            // hardware scan timeout or drop duplicates while Stock is scanning.
++            bundle.push_back(
++                    MakePendingCmd(CmdOwner::kWatch, opcode, BuildLeSetExtScanEnable(enable)));
++            if (!want_real_scan && watch_modified_scan_params_ &&
++                !stock_last_scan_params_.empty()) {
++              watch_modified_scan_params_ = false;
++              bundle.push_back(MakePendingCmd(CmdOwner::kInternal, kOpLeSetExtScanParams,
++                                              stock_last_scan_params_,
++                                              InternalTag::kRestoreStockScanParams));
++            }
++            EnqueueCmdBundleLocked(std::move(bundle), &work, /*queue_async_hal_tx=*/true,
++                                   /*is_watch_origin=*/true);
++          }
++        }
++      }
++    }
++    // 6. Atomic Watch LE Extended Create Connection (0x2043) & Cancel (0x200E).
++    else if (opcode == kOpLeExtCreateConnection) {
++      if (!ValidateWatchExtCreateConnection(cmd)) {
++        QueueWatchPacketLocked(kH4Event, BuildCommandStatus(opcode, kErrInvalidParams),
++                               /*is_adv_report=*/false, &work);
++      } else if (watch_connect_pending_ || awaiting_internal_stock_cancel_evt_ ||
++                 CountWatchQueuedCmdsLocked() >= kMaxWatchQueuedCmds) {
++        QueueWatchPacketLocked(kH4Event, BuildCommandStatus(opcode, kErrCommandDisallowed),
++                               /*is_adv_report=*/false, &work);
++      } else {
++        watch_connect_pending_ = true;
++        watch_connect_waiting_cleanup_evt_ = false;
++        deferred_watch_connect_cmd_ = cmd;
++
++        if (stock_connect_pending_ && !stock_connect_suspended_) {
++          stock_connect_suspended_ = true;
++          awaiting_internal_stock_cancel_evt_ = true;
++          stock_cancelled_during_defer_ = false;
++          EnqueueCmdLocked(MakePendingCmd(CmdOwner::kInternal, kOpLeCreateConnectionCancel,
++                                          BuildLeCreateConnectionCancel(),
++                                          InternalTag::kCancelStockConnForWatch),
++                           &work, /*queue_async_hal_tx=*/true);
++        } else {
++          LaunchDeferredWatchConnectLocked(&work, /*queue_async_hal_tx=*/true);
++        }
++      }
++    } else if (opcode == kOpLeCreateConnectionCancel) {
++      if (!watch_connect_pending_) {
++        QueueWatchPacketLocked(kH4Event, BuildCommandComplete(opcode, kErrCommandDisallowed),
++                               /*is_adv_report=*/false, &work);
++      } else if (awaiting_internal_stock_cancel_evt_) {
++        watch_connect_pending_ = false;
++        watch_connect_waiting_cleanup_evt_ = false;
++        deferred_watch_connect_cmd_.clear();
++        QueueWatchPacketLocked(kH4Event, BuildCommandComplete(opcode, kErrSuccess),
++                               /*is_adv_report=*/false, &work);
++        QueueWatchPacketLocked(kH4Event, BuildSyntheticLeEnhancedConnCompleteCancel(),
++                               /*is_adv_report=*/false, &work);
++      } else if (CountWatchQueuedCmdsLocked() >= kMaxWatchQueuedCmds) {
++        QueueWatchPacketLocked(kH4Event, BuildCommandStatus(opcode, kErrCommandDisallowed),
++                               /*is_adv_report=*/false, &work);
++      } else {
++        EnqueueCmdLocked(MakePendingCmd(CmdOwner::kWatch, opcode, cmd), &work,
++                         /*queue_async_hal_tx=*/true);
++      }
++    }
++    // 7. Handle-gated per-connection commands (strictly verified against watch_conn_handles_).
++    else if (bool handle_async = false; IsHandleGatedWatchOpcode(opcode, &handle_async)) {
++      if (cmd.size() < 5) {
++        QueueWatchPacketLocked(kH4Event,
++                               handle_async ? BuildCommandStatus(opcode, kErrInvalidParams)
++                                            : BuildCommandComplete(opcode, kErrInvalidParams),
++                               /*is_adv_report=*/false, &work);
++      } else {
++        uint16_t handle = ReadLe16(cmd, 3) & 0x0FFF;
++        if (watch_conn_handles_.count(handle) == 0) {
++          log::warn("hci_mux: rejected Watch opcode 0x{:04x} for non-Watch handle=0x{:04x}",
++                    opcode, handle);
++          QueueWatchPacketLocked(kH4Event,
++                                 handle_async ? BuildCommandStatus(opcode, kErrUnknownConnection)
++                                              : BuildCommandComplete(opcode, kErrUnknownConnection),
++                                 /*is_adv_report=*/false, &work);
++        } else if (CountWatchQueuedCmdsLocked() >= kMaxWatchQueuedCmds) {
++          QueueWatchPacketLocked(kH4Event, BuildCommandStatus(opcode, kErrCommandDisallowed),
++                                 /*is_adv_report=*/false, &work);
++        } else {
++          EnqueueCmdLocked(MakePendingCmd(CmdOwner::kWatch, opcode, cmd), &work,
++                           /*queue_async_hal_tx=*/true);
++        }
++      }
++    }
++    // 8. Fail closed for all other opcodes (vendor commands, BR/EDR, Filter Accept List, etc.).
++    else {
++      log::warn("hci_mux: blocked disallowed Watch HCI opcode=0x{:04x}", opcode);
++      QueueWatchPacketLocked(kH4Event, BuildCommandComplete(opcode, kErrUnknownCommand),
++                             /*is_adv_report=*/false, &work);
++    }
++  }
++  ExecuteOutbound(std::move(work), /*allow_direct_hal_tx=*/false);
++}
++
++bool HciBackendMux::HandleWatchAcl(const std::vector<uint8_t>& acl) {
++  OutboundWork work;
++  {
++    std::lock_guard<std::mutex> lock(mu_);
++    if (stop_requested_ || !watch_client_attached_) {
++      return false;
++    }
++    if (acl.size() < 4) {
++      log::warn("hci_mux: malformed Watch ACL header len={}; disconnecting", acl.size());
++      return false;
++    }
++    uint16_t hdr = ReadLe16(acl, 0);
++    uint16_t handle = hdr & 0x0FFF;
++    uint8_t bc_flag = static_cast<uint8_t>((hdr >> 14) & 0x03);
++    uint16_t data_len = ReadLe16(acl, 2);
++
++    if (watch_conn_handles_.count(handle) == 0) {
++      log::warn("hci_mux: dropped Watch TX ACL for non-Watch handle=0x{:04x}", handle);
++      return true;
++    }
++    if (bc_flag != 0) {
++      log::warn("hci_mux: rejected Watch TX ACL with non-zero bc_flag={}; disconnecting",
++                bc_flag);
++      return false;
++    }
++    if (real_le_pkt_len_ == 0 || watch_le_num_pkts_ == 0) {
++      log::warn("hci_mux: rejected Watch TX ACL before LE buffer partition ready "
++                "(pkt_len={} watch_pkts={}); disconnecting",
++                real_le_pkt_len_, watch_le_num_pkts_);
++      return false;
++    }
++    if (data_len == 0 || data_len > real_le_pkt_len_ || acl.size() != 4u + data_len) {
++      log::warn("hci_mux: rejected Watch TX ACL with invalid len={} (max={}); "
++                "disconnecting",
++                data_len, real_le_pkt_len_);
++      return false;
++    }
++    if (watch_acl_inflight_total_ >= watch_le_num_pkts_) {
++      log::warn("hci_mux: Watch TX ACL credit overflow (inflight={} limit={}); "
++                "disconnecting",
++                watch_acl_inflight_total_, watch_le_num_pkts_);
++      return false;
++    }
++
++    watch_acl_inflight_[handle] += 1;
++    watch_acl_inflight_total_ += 1;
++    QueueRealTxLocked(RealTxItem::Type::kAcl, acl, &work);
++  }
++  ExecuteOutbound(std::move(work), /*allow_direct_hal_tx=*/false);
++  return true;
++}
++
++void HciBackendMux::LaunchDeferredWatchConnectLocked(OutboundWork* work,
++                                                              bool queue_async_hal_tx) {
++  if (deferred_watch_connect_cmd_.empty() || !watch_connect_pending_) {
++    return;
++  }
++  std::vector<PendingCmd> bundle;
++  if (real_scan_enabled_) {
++    real_scan_enabled_ = false;
++    scan_paused_for_watch_connect_ = true;
++    bundle.push_back(MakePendingCmd(CmdOwner::kInternal, kOpLeSetExtScanEnable,
++                                    BuildLeSetExtScanEnable(false),
++                                    InternalTag::kPauseScanForWatchConnect));
++  }
++  if (watch_has_random_addr_) {
++    controller_has_watch_addr_ = true;
++    bundle.push_back(MakePendingCmd(CmdOwner::kInternal, kOpLeSetRandomAddress,
++                                    BuildLeSetRandomAddress(watch_random_addr_),
++                                    InternalTag::kSetWatchRandomAddr));
++  }
++  uint16_t opcode = ReadLe16(deferred_watch_connect_cmd_, 0);
++  bundle.push_back(MakePendingCmd(CmdOwner::kWatch, opcode, std::move(deferred_watch_connect_cmd_)));
++  deferred_watch_connect_cmd_.clear();
++  EnqueueCmdBundleLocked(std::move(bundle), work, queue_async_hal_tx, /*is_watch_origin=*/true);
++}
++
++void HciBackendMux::ScheduleRestoreAfterWatchConnectLocked(OutboundWork* work,
++                                                                    bool queue_async_hal_tx) {
++  std::vector<PendingCmd> bundle;
++
++  bool need_restore_addr =
++          (controller_has_watch_addr_ || stock_random_addr_dirty_) && stock_has_random_addr_;
++  bool need_restore_scan_params =
++          (stock_scan_params_dirty_ || (!watch_scan_enabled_ && watch_modified_scan_params_)) &&
++          !stock_last_scan_params_.empty();
++  bool paused_for_restore = false;
++
++  if (real_scan_enabled_ && (need_restore_addr || need_restore_scan_params)) {
++    paused_for_restore = true;
++    bundle.push_back(MakePendingCmd(CmdOwner::kInternal, kOpLeSetExtScanEnable,
++                                    BuildLeSetExtScanEnable(false), InternalTag::kPauseScanForCmd));
++  }
++
++  // Step 1: Restore Stock random address while both scan & initiator are idle.
++  if (controller_has_watch_addr_ || stock_random_addr_dirty_) {
++    controller_has_watch_addr_ = false;
++    stock_random_addr_dirty_ = false;
++    if (stock_has_random_addr_) {
++      bundle.push_back(MakePendingCmd(CmdOwner::kInternal, kOpLeSetRandomAddress,
++                                      BuildLeSetRandomAddress(stock_random_addr_),
++                                      InternalTag::kRestoreStockRandomAddr));
++    }
++  }
++
++  // Step 2: Restore Stock scan params (if dirty or Watch stopped scanning) and re-enable scan.
++  if (need_restore_scan_params) {
++    stock_scan_params_dirty_ = false;
++    watch_modified_scan_params_ = false;
++    bundle.push_back(MakePendingCmd(CmdOwner::kInternal, kOpLeSetExtScanParams,
++                                    stock_last_scan_params_, InternalTag::kRestoreStockScanParams));
++  }
++
++  bool want_real_scan = (stock_scan_enabled_ || watch_scan_enabled_);
++  if (paused_for_restore) {
++    scan_paused_for_watch_connect_ = false;
++    std::vector<uint8_t> resume_cmd =
++            (stock_scan_enabled_ && !watch_scan_enabled_ && !stock_last_scan_enable_.empty())
++                    ? stock_last_scan_enable_
++                    : BuildLeSetExtScanEnable(true);
++    bundle.push_back(MakePendingCmd(CmdOwner::kInternal, kOpLeSetExtScanEnable,
++                                    std::move(resume_cmd), InternalTag::kResumeScanAfterCmd));
++  } else if (scan_paused_for_watch_connect_ || (want_real_scan && !real_scan_enabled_)) {
++    scan_paused_for_watch_connect_ = false;
++    if (want_real_scan) {
++      real_scan_enabled_ = true;
++      std::vector<uint8_t> scan_cmd =
++              (!watch_scan_enabled_ && !stock_last_scan_enable_.empty())
++                      ? stock_last_scan_enable_
++                      : BuildLeSetExtScanEnable(true);
++      bundle.push_back(MakePendingCmd(CmdOwner::kInternal, kOpLeSetExtScanEnable,
++                                      std::move(scan_cmd),
++                                      InternalTag::kRestoreScanAfterWatchConnect));
++    }
++  }
++
++  // Step 3: Re-arm suspended Stock LE Create Connection if still pending.
++  if (stock_connect_suspended_) {
++    stock_connect_suspended_ = false;
++    if (stock_connect_pending_ && !stock_last_create_conn_cmd_.empty()) {
++      uint16_t opcode = ReadLe16(stock_last_create_conn_cmd_, 0);
++      bundle.push_back(MakePendingCmd(CmdOwner::kInternal, opcode, stock_last_create_conn_cmd_,
++                                      InternalTag::kRearmStockConnect));
++    }
++  }
++
++  if (!bundle.empty()) {
++    EnqueueCmdBundleLocked(std::move(bundle), work, queue_async_hal_tx, /*is_watch_origin=*/false);
++  }
++}
++
++void HciBackendMux::CleanupWatchStateLocked(bool /*notify_watch*/, OutboundWork* work,
++                                                     bool queue_async_hal_tx) {
++  // Drop any unstarted Watch-origin queued commands so dead Watch traffic does not run after
++  // reset or disconnect.
++  cmd_queue_.erase(
++          std::remove_if(cmd_queue_.begin(), cmd_queue_.end(),
++                         [this](const PendingCmd& c) {
++                           if (c.bundle_id != 0 && c.bundle_id == active_bundle_id_) {
++                             return false;
++                           }
++                           return c.owner == CmdOwner::kWatch || c.is_watch_origin;
++                         }),
++          cmd_queue_.end());
++
++  std::vector<PendingCmd> bundle;
++
++  // 1. Cancel any active Watch connect attempt (guarded against duplicate cancels).
++  if (watch_connect_pending_) {
++    if (!deferred_watch_connect_cmd_.empty()) {
++      deferred_watch_connect_cmd_.clear();
++      watch_connect_pending_ = false;
++      watch_connect_waiting_cleanup_evt_ = false;
++    } else if (!watch_connect_waiting_cleanup_evt_) {
++      watch_connect_waiting_cleanup_evt_ = true;
++      bundle.push_back(MakePendingCmd(CmdOwner::kInternal, kOpLeCreateConnectionCancel,
++                                      BuildLeCreateConnectionCancel(),
++                                      InternalTag::kCleanupCancelWatchConnect));
++    }
++  }
++
++  // 2. Disable Watch scan; turn off real scan if Stock is not scanning, and restore Stock addr /
++  //    scan params if modified.
++  watch_scan_enabled_ = false;
++  if (!watch_connect_pending_ && !awaiting_internal_stock_cancel_evt_) {
++    bool want_real_scan = stock_scan_enabled_;
++    bool need_restore_addr =
++            (controller_has_watch_addr_ || stock_random_addr_dirty_) && stock_has_random_addr_;
++    bool need_restore_scan_params =
++            (watch_modified_scan_params_ || stock_scan_params_dirty_) &&
++            !stock_last_scan_params_.empty();
++
++    if (real_scan_enabled_ && !want_real_scan) {
++      real_scan_enabled_ = false;
++      bundle.push_back(MakePendingCmd(CmdOwner::kInternal, kOpLeSetExtScanEnable,
++                                      BuildLeSetExtScanEnable(false)));
++      if (need_restore_addr) {
++        controller_has_watch_addr_ = false;
++        stock_random_addr_dirty_ = false;
++        bundle.push_back(MakePendingCmd(CmdOwner::kInternal, kOpLeSetRandomAddress,
++                                        BuildLeSetRandomAddress(stock_random_addr_),
++                                        InternalTag::kRestoreStockRandomAddr));
++      }
++      if (need_restore_scan_params) {
++        watch_modified_scan_params_ = false;
++        stock_scan_params_dirty_ = false;
++        bundle.push_back(MakePendingCmd(CmdOwner::kInternal, kOpLeSetExtScanParams,
++                                        stock_last_scan_params_,
++                                        InternalTag::kRestoreStockScanParams));
++      }
++    } else if (need_restore_addr || need_restore_scan_params) {
++      bool need_pause_resume = real_scan_enabled_;
++      if (need_pause_resume) {
++        bundle.push_back(MakePendingCmd(CmdOwner::kInternal, kOpLeSetExtScanEnable,
++                                        BuildLeSetExtScanEnable(false),
++                                        InternalTag::kPauseScanForCmd));
++      }
++      if (need_restore_addr) {
++        controller_has_watch_addr_ = false;
++        stock_random_addr_dirty_ = false;
++        bundle.push_back(MakePendingCmd(CmdOwner::kInternal, kOpLeSetRandomAddress,
++                                        BuildLeSetRandomAddress(stock_random_addr_),
++                                        InternalTag::kRestoreStockRandomAddr));
++      }
++      if (need_restore_scan_params) {
++        watch_modified_scan_params_ = false;
++        stock_scan_params_dirty_ = false;
++        bundle.push_back(MakePendingCmd(CmdOwner::kInternal, kOpLeSetExtScanParams,
++                                        stock_last_scan_params_,
++                                        InternalTag::kRestoreStockScanParams));
++      }
++      if (need_pause_resume) {
++        std::vector<uint8_t> resume_cmd =
++                stock_last_scan_enable_.empty() ? BuildLeSetExtScanEnable(true)
++                                                : stock_last_scan_enable_;
++        bundle.push_back(MakePendingCmd(CmdOwner::kInternal, kOpLeSetExtScanEnable,
++                                        std::move(resume_cmd), InternalTag::kResumeScanAfterCmd));
++      }
++    }
++  }
++
++  // 3. Move lingering Watch handles to watch_cleanup_disconnect_handles_ and disconnect cleanly.
++  for (uint16_t handle : watch_conn_handles_) {
++    ReleaseWatchAclInflightForHandleLocked(handle);
++    watch_cleanup_disconnect_handles_.insert(handle);
++    bundle.push_back(MakePendingCmd(CmdOwner::kInternal, kOpDisconnect, BuildDisconnect(handle),
++                                    InternalTag::kCleanupDisconnectWatch, handle));
++  }
++  watch_conn_handles_.clear();
++
++  if (!bundle.empty()) {
++    EnqueueCmdBundleLocked(std::move(bundle), work, queue_async_hal_tx, /*is_watch_origin=*/false);
++  }
++}
++
++void HciBackendMux::OnRealInitComplete() {
++  std::shared_ptr<HciBackendCallbacks> cb;
++  {
++    std::lock_guard<std::mutex> lock(mu_);
++    if (stop_requested_) {
++      return;
++    }
++    initialized_ = true;
++    if (register_as_active_on_init_) {
++      std::lock_guard<std::mutex> active_lock(g_active_mux_mu);
++      g_active_mux = weak_from_this();
++      g_active_mux_raw = this;
++      registered_as_active_ = true;
++    }
++    StartIoThreadLocked();
++    cb = stock_callbacks_;
++  }
++  if (cb) {
++    cb->initializationComplete();
++  }
++}
++
++void HciBackendMux::OnRealHciEvent(const std::vector<uint8_t>& packet) {
++  OutboundWork work;
++  {
++    std::lock_guard<std::mutex> lock(mu_);
++    if (stop_requested_) {
++      return;
++    }
++    if (packet.size() < 2) {
++      work.stock_events.push_back(packet);
++    } else {
++      uint8_t evt_code = packet[0];
++      switch (evt_code) {
++        case kEvtCommandComplete:
++          HandleCommandCompleteOrStatusLocked(packet, /*is_status=*/false, &work);
++          break;
++        case kEvtCommandStatus:
++          HandleCommandCompleteOrStatusLocked(packet, /*is_status=*/true, &work);
++          break;
++        case kEvtNumberOfCompletedPackets:
++          HandleNumberOfCompletedPacketsLocked(packet, &work);
++          break;
++        case kEvtLeMeta:
++          HandleLeMetaEventLocked(packet, &work);
++          break;
++        case kEvtConnectionComplete:
++        case kEvtSyncConnectionComplete: {
++          if (packet.size() >= 5 && packet[2] == kErrSuccess) {
++            uint16_t handle = ReadLe16(packet, 3) & 0x0FFF;
++            watch_conn_handles_.erase(handle);
++            watch_cleanup_disconnect_handles_.erase(handle);
++            ReleaseWatchAclInflightForHandleLocked(handle);
++          }
++          work.stock_events.push_back(packet);
++          break;
++        }
++        case kEvtDisconnectionComplete: {
++          if (packet.size() >= 6) {
++            uint8_t status = packet[2];
++            uint16_t handle = ReadLe16(packet, 3) & 0x0FFF;
++            if (watch_conn_handles_.count(handle) > 0) {
++              if (status == kErrSuccess) {
++                watch_conn_handles_.erase(handle);
++                ReleaseWatchAclInflightForHandleLocked(handle);
++              }
++              QueueWatchPacketLocked(kH4Event, packet, /*is_adv_report=*/false, &work);
++              break;
++            }
++            if (watch_cleanup_disconnect_handles_.count(handle) > 0) {
++              if (status == kErrSuccess) {
++                watch_cleanup_disconnect_handles_.erase(handle);
++                ReleaseWatchAclInflightForHandleLocked(handle);
++              }
++              break;
++            }
++          }
++          work.stock_events.push_back(packet);
++          break;
++        }
++        case kEvtEncryptionChangeV1:
++        case kEvtEncryptionChangeV2:
++        case kEvtEncryptionKeyRefreshComplete:
++        case kEvtReadRemoteVersionComplete: {
++          if (packet.size() >= 5) {
++            uint16_t handle = ReadLe16(packet, 3) & 0x0FFF;
++            if (watch_cleanup_disconnect_handles_.count(handle) > 0) {
++              break;
++            }
++            if (watch_conn_handles_.count(handle) > 0) {
++              QueueWatchPacketLocked(kH4Event, packet, /*is_adv_report=*/false, &work);
++              break;
++            }
++          }
++          work.stock_events.push_back(packet);
++          break;
++        }
++        case kEvtHardwareError:
++          work.stock_events.push_back(packet);
++          QueueWatchPacketLocked(kH4Event, packet, /*is_adv_report=*/false, &work);
++          break;
++        default:
++          work.stock_events.push_back(packet);
++          break;
++      }
++    }
++  }
++  ExecuteOutbound(std::move(work), /*allow_direct_hal_tx=*/false);
++}
++
++void HciBackendMux::HandleCommandCompleteOrStatusLocked(const std::vector<uint8_t>& packet,
++                                                                 bool is_status,
++                                                                 OutboundWork* work) {
++  if ((!is_status && packet.size() < 5) || (is_status && packet.size() < 6)) {
++    work->stock_events.push_back(packet);
++    return;
++  }
++  uint16_t opcode = is_status ? ReadLe16(packet, 4) : ReadLe16(packet, 3);
++  uint8_t status = is_status ? packet[2] : (packet.size() >= 6 ? packet[5] : kErrSuccess);
++
++  if (opcode == 0x0000) {
++    work->stock_events.push_back(packet);
++    return;
++  }
++
++  CmdOwner owner = CmdOwner::kStock;
++  InternalTag tag = InternalTag::kNone;
++  uint16_t target_handle = 0;
++  bool intended_scan_enable = false;
++  if (inflight_owner_ != CmdOwner::kNone && inflight_opcode_ == opcode) {
++    owner = inflight_owner_;
++    tag = inflight_tag_;
++    target_handle = inflight_target_handle_;
++    intended_scan_enable = inflight_intended_scan_enable_;
++    inflight_owner_ = CmdOwner::kNone;
++    inflight_opcode_ = 0;
++    inflight_tag_ = InternalTag::kNone;
++    inflight_target_handle_ = 0;
++    inflight_intended_scan_enable_ = false;
++  } else if (inflight_owner_ != CmdOwner::kNone) {
++    log::warn("hci_mux: unexpected {} opcode=0x{:04x} while waiting for 0x{:04x}",
++              is_status ? "CommandStatus" : "CommandComplete", opcode, inflight_opcode_);
++  }
++
++  if (!is_status && opcode == kOpLeSetExtScanEnable) {
++    if (tag == InternalTag::kPauseScanForCmd) {
++      // Transient pause inside an atomic bundle; steady-state real_scan_enabled_ is finalized
++      // when kResumeScanAfterCmd executes or is skipped.
++    } else if (status == kErrSuccess) {
++      real_scan_enabled_ = intended_scan_enable;
++    } else {
++      if (intended_scan_enable) {
++        real_scan_enabled_ = false;
++      } else if (status == kErrCommandDisallowed) {
++        real_scan_enabled_ = false;
++      } else {
++        real_scan_enabled_ = true;
++      }
++    }
++  }
++
++  if (owner == CmdOwner::kStock) {
++    std::vector<uint8_t> delivered = packet;
++    if (!is_status && delivered.size() >= 3 && delivered[2] == 0) {
++      delivered[2] = 1;
++    } else if (is_status && delivered.size() >= 4 && delivered[3] == 0) {
++      delivered[3] = 1;
++    }
++
++    if (!is_status && status == kErrSuccess) {
++      if (opcode == kOpReadBdAddr && delivered.size() >= 12) {
++        std::memcpy(bd_addr_.data(), delivered.data() + 6, 6);
++        has_bd_addr_ = true;
++      } else if (opcode == kOpReadBufferSize && delivered.size() >= 13) {
++        real_acl_pkt_len_ = ReadLe16(delivered, 6);
++        real_sco_pkt_len_ = delivered[8];
++        real_acl_num_pkts_ = ReadLe16(delivered, 9);
++        real_sco_num_pkts_ = ReadLe16(delivered, 11);
++        if (le_using_shared_acl_buffer_ && real_acl_num_pkts_ >= 6) {
++          watch_le_num_pkts_ = ComputeWatchLeReservation(
++                  static_cast<uint8_t>(std::min<uint16_t>(real_acl_num_pkts_, 255)));
++          if (watch_le_num_pkts_ > 0 && real_acl_num_pkts_ > watch_le_num_pkts_) {
++            uint16_t stock_acl = real_acl_num_pkts_ - watch_le_num_pkts_;
++            delivered[9] = static_cast<uint8_t>(stock_acl & 0xFF);
++            delivered[10] = static_cast<uint8_t>((stock_acl >> 8) & 0xFF);
++            if (real_le_pkt_len_ == 0) {
++              real_le_pkt_len_ = real_acl_pkt_len_;
++            }
++            log::info(
++                    "hci_mux: partitioned shared ACL buffers total={} stock={} watch={} "
++                    "pkt_len={}",
++                    real_acl_num_pkts_, stock_acl, watch_le_num_pkts_, real_le_pkt_len_);
++          }
++        }
++      } else if ((opcode == kOpLeReadBufferSizeV1 || opcode == kOpLeReadBufferSizeV2) &&
++                 delivered.size() >= 9) {
++        real_le_pkt_len_ = ReadLe16(delivered, 6);
++        real_le_num_pkts_ = delivered[8];
++        if (real_le_num_pkts_ == 0) {
++          le_using_shared_acl_buffer_ = true;
++          if (real_acl_num_pkts_ >= 6) {
++            watch_le_num_pkts_ = ComputeWatchLeReservation(
++                    static_cast<uint8_t>(std::min<uint16_t>(real_acl_num_pkts_, 255)));
++            if (real_le_pkt_len_ == 0) {
++              real_le_pkt_len_ = real_acl_pkt_len_;
++            }
++          } else {
++            watch_le_num_pkts_ = 0;
++          }
++        } else {
++          le_using_shared_acl_buffer_ = false;
++          watch_le_num_pkts_ = ComputeWatchLeReservation(real_le_num_pkts_);
++          if (watch_le_num_pkts_ > 0 && real_le_num_pkts_ > watch_le_num_pkts_) {
++            delivered[8] = static_cast<uint8_t>(real_le_num_pkts_ - watch_le_num_pkts_);
++            log::info(
++                    "hci_mux: partitioned LE ACL buffers total={} stock={} watch={} "
++                    "pkt_len={}",
++                    real_le_num_pkts_, delivered[8], watch_le_num_pkts_, real_le_pkt_len_);
++          }
++        }
++      }
++    }
++
++    if (is_status && status != kErrSuccess &&
++        (opcode == kOpLeExtCreateConnection || opcode == kOpLeCreateConnection)) {
++      stock_connect_pending_ = false;
++    }
++    work->stock_events.push_back(std::move(delivered));
++  } else if (owner == CmdOwner::kWatch) {
++    if (!is_status && status == kErrSuccess && opcode == kOpReadBdAddr && packet.size() >= 12) {
++      std::memcpy(bd_addr_.data(), packet.data() + 6, 6);
++      has_bd_addr_ = true;
++    }
++    if (is_status && status != kErrSuccess && opcode == kOpLeExtCreateConnection) {
++      watch_connect_pending_ = false;
++      watch_connect_waiting_cleanup_evt_ = false;
++      cmd_queue_.erase(
++              std::remove_if(cmd_queue_.begin(), cmd_queue_.end(),
++                             [](const PendingCmd& c) {
++                               return c.owner == CmdOwner::kInternal &&
++                                      c.tag == InternalTag::kCleanupCancelWatchConnect;
++                             }),
++              cmd_queue_.end());
++      ScheduleRestoreAfterWatchConnectLocked(work, /*queue_async_hal_tx=*/true);
++    }
++    QueueWatchPacketLocked(kH4Event, packet, /*is_adv_report=*/false, work);
++  } else if (owner == CmdOwner::kInternal) {
++    if (tag == InternalTag::kCancelStockConnForWatch && !is_status && status != kErrSuccess) {
++      awaiting_internal_stock_cancel_evt_ = false;
++      stock_cancelled_during_defer_ = false;
++      stock_connect_suspended_ = false;
++      stock_connect_pending_ = false;
++      if (watch_connect_pending_) {
++        LaunchDeferredWatchConnectLocked(work, /*queue_async_hal_tx=*/true);
++      } else {
++        ScheduleRestoreAfterWatchConnectLocked(work, /*queue_async_hal_tx=*/true);
++      }
++    } else if (tag == InternalTag::kCleanupCancelWatchConnect && !is_status &&
++               status != kErrSuccess) {
++      watch_connect_pending_ = false;
++      watch_connect_waiting_cleanup_evt_ = false;
++      ScheduleRestoreAfterWatchConnectLocked(work, /*queue_async_hal_tx=*/true);
++    } else if (tag == InternalTag::kCleanupDisconnectWatch && status != kErrSuccess) {
++      log::warn("hci_mux: internal disconnect failed for handle=0x{:04x} status=0x{:02x}; "
++                "releasing cleanup handle",
++                target_handle, status);
++      watch_cleanup_disconnect_handles_.erase(target_handle);
++      ReleaseWatchAclInflightForHandleLocked(target_handle);
++    }
++  }
++
++  PumpNextCmdLocked(work, /*queue_async_hal_tx=*/true);
++}
++
++void HciBackendMux::HandleLeMetaEventLocked(const std::vector<uint8_t>& packet,
++                                                     OutboundWork* work) {
++  if (packet.size() < 3) {
++    work->stock_events.push_back(packet);
++    return;
++  }
++  uint8_t subevent = packet[2];
++
++  switch (subevent) {
++    case kLeSubAdvReport:
++    case kLeSubExtAdvReport:
++      if (stock_scan_enabled_) {
++        work->stock_events.push_back(packet);
++      }
++      if (watch_scan_enabled_) {
++        QueueWatchPacketLocked(kH4Event, packet, /*is_adv_report=*/true, work);
++      }
++      return;
++
++    case kLeSubScanTimeout: {
++      real_scan_enabled_ = false;
++      if ((stock_scan_enabled_ || watch_scan_enabled_) && !watch_connect_pending_ &&
++          !scan_paused_for_watch_connect_ && !awaiting_internal_stock_cancel_evt_) {
++        std::vector<uint8_t> resume_cmd =
++                (stock_scan_enabled_ && !watch_scan_enabled_ && !stock_last_scan_enable_.empty())
++                        ? stock_last_scan_enable_
++                        : BuildLeSetExtScanEnable(true);
++        real_scan_enabled_ = true;
++        EnqueueCmdLocked(MakePendingCmd(CmdOwner::kInternal, kOpLeSetExtScanEnable,
++                                        std::move(resume_cmd), InternalTag::kResumeScanAfterCmd),
++                         work, /*queue_async_hal_tx=*/true);
++      }
++      return;
++    }
++
++    case kLeSubConnComplete:
++    case kLeSubEnhancedConnComplete:
++    case kLeSubEnhancedConnCompleteV2: {
++      if (packet.size() < 7) {
++        work->stock_events.push_back(packet);
++        return;
++      }
++      uint8_t status = packet[3];
++      uint16_t handle = ReadLe16(packet, 4) & 0x0FFF;
++      uint8_t role = packet[6];
++
++      // 1. Incoming Peripheral connection (role == 0x01) on a Stock advertising set always goes
++      //    to Stock even if Watch is concurrently initiating a Central connection.
++      if (status == kErrSuccess && role == 0x01) {
++        watch_conn_handles_.erase(handle);
++        watch_cleanup_disconnect_handles_.erase(handle);
++        ReleaseWatchAclInflightForHandleLocked(handle);
++        work->stock_events.push_back(packet);
++        return;
++      }
++
++      // 2. Internal cancellation of Stock auto-connect to make room for Watch connect.
++      if (awaiting_internal_stock_cancel_evt_) {
++        awaiting_internal_stock_cancel_evt_ = false;
++        bool stock_already_cancelled = stock_cancelled_during_defer_;
++        stock_cancelled_during_defer_ = false;
++        if (status == kErrUnknownConnection) {
++          if (watch_connect_pending_) {
++            LaunchDeferredWatchConnectLocked(work, /*queue_async_hal_tx=*/true);
++          } else {
++            ScheduleRestoreAfterWatchConnectLocked(work, /*queue_async_hal_tx=*/true);
++          }
++          return;
++        }
++        if (stock_already_cancelled) {
++          // Stock already received a synthetic cancel while our internal cancel was in flight.
++          // If the controller raced and established a handle anyway, disconnect it internally.
++          if (status == kErrSuccess) {
++            watch_cleanup_disconnect_handles_.insert(handle);
++            EnqueueCmdLocked(MakePendingCmd(CmdOwner::kInternal, kOpDisconnect,
++                                            BuildDisconnect(handle),
++                                            InternalTag::kCleanupDisconnectWatch, handle),
++                             work, /*queue_async_hal_tx=*/true);
++          }
++        } else {
++          stock_connect_pending_ = false;
++          stock_connect_suspended_ = false;
++          if (status == kErrSuccess) {
++            watch_conn_handles_.erase(handle);
++            watch_cleanup_disconnect_handles_.erase(handle);
++            ReleaseWatchAclInflightForHandleLocked(handle);
++          }
++          work->stock_events.push_back(packet);
++        }
++        if (watch_connect_pending_) {
++          LaunchDeferredWatchConnectLocked(work, /*queue_async_hal_tx=*/true);
++        } else {
++          ScheduleRestoreAfterWatchConnectLocked(work, /*queue_async_hal_tx=*/true);
++        }
++        return;
++      }
++
++      // 3. Watch Central connection completion or cancellation.
++      if (watch_connect_pending_) {
++        watch_connect_pending_ = false;
++        if (watch_connect_waiting_cleanup_evt_) {
++          watch_connect_waiting_cleanup_evt_ = false;
++          if (status == kErrSuccess) {
++            watch_cleanup_disconnect_handles_.insert(handle);
++            EnqueueCmdLocked(MakePendingCmd(CmdOwner::kInternal, kOpDisconnect,
++                                            BuildDisconnect(handle),
++                                            InternalTag::kCleanupDisconnectWatch, handle),
++                             work, /*queue_async_hal_tx=*/true);
++          }
++          ScheduleRestoreAfterWatchConnectLocked(work, /*queue_async_hal_tx=*/true);
++          return;
++        }
++        if (status == kErrSuccess) {
++          watch_cleanup_disconnect_handles_.erase(handle);
++          ReleaseWatchAclInflightForHandleLocked(handle);
++          watch_conn_handles_.insert(handle);
++        }
++        QueueWatchPacketLocked(kH4Event, packet, /*is_adv_report=*/false, work);
++        ScheduleRestoreAfterWatchConnectLocked(work, /*queue_async_hal_tx=*/true);
++        return;
++      }
++
++      // 4. Normal Stock Central connection completion.
++      stock_connect_pending_ = false;
++      stock_connect_suspended_ = false;
++      if (status == kErrSuccess) {
++        watch_conn_handles_.erase(handle);
++        watch_cleanup_disconnect_handles_.erase(handle);
++        ReleaseWatchAclInflightForHandleLocked(handle);
++      }
++      work->stock_events.push_back(packet);
++      return;
++    }
++
++    case kLeSubConnUpdateComplete:
++    case kLeSubReadRemoteFeaturesComplete:
++    case kLeSubPhyUpdateComplete: {
++      if (packet.size() >= 6) {
++        uint16_t handle = ReadLe16(packet, 4) & 0x0FFF;
++        if (watch_cleanup_disconnect_handles_.count(handle) > 0) {
++          return;
++        }
++        if (watch_conn_handles_.count(handle) > 0) {
++          QueueWatchPacketLocked(kH4Event, packet, /*is_adv_report=*/false, work);
++          return;
++        }
++      }
++      work->stock_events.push_back(packet);
++      return;
++    }
++
++    case kLeSubLtkRequest:
++    case kLeSubRemoteConnParamReq:
++    case kLeSubDataLengthChange:
++    case kLeSubChannelSelectionAlg: {
++      if (packet.size() >= 5) {
++        uint16_t handle = ReadLe16(packet, 3) & 0x0FFF;
++        if (watch_cleanup_disconnect_handles_.count(handle) > 0) {
++          return;
++        }
++        if (watch_conn_handles_.count(handle) > 0) {
++          QueueWatchPacketLocked(kH4Event, packet, /*is_adv_report=*/false, work);
++          return;
++        }
++      }
++      work->stock_events.push_back(packet);
++      return;
++    }
++
++    default:
++      work->stock_events.push_back(packet);
++      return;
++  }
++}
++
++void HciBackendMux::HandleNumberOfCompletedPacketsLocked(
++        const std::vector<uint8_t>& packet, OutboundWork* work) {
++  if (packet.size() < 3) {
++    work->stock_events.push_back(packet);
++    return;
++  }
++  uint8_t count = packet[2];
++  if (count > kMaxNumCompletedPacketsHandles ||
++      packet.size() < 3u + static_cast<size_t>(count) * 4u) {
++    log::warn("hci_mux: rejected malformed Number_Of_Completed_Packets count={} len={}",
++              count, packet.size());
++    return;
++  }
++
++  std::vector<uint8_t> stock_entries;
++  std::vector<uint8_t> watch_entries;
++  uint8_t stock_count = 0;
++  uint8_t watch_count = 0;
++
++  for (uint8_t i = 0; i < count; ++i) {
++    size_t off = 3 + static_cast<size_t>(i) * 4;
++    uint16_t handle = ReadLe16(packet, off) & 0x0FFF;
++    uint16_t completed = ReadLe16(packet, off + 2);
++    bool in_watch = (watch_conn_handles_.count(handle) > 0);
++    bool in_cleanup = (watch_cleanup_disconnect_handles_.count(handle) > 0);
++    if (in_watch || in_cleanup) {
++      auto it = watch_acl_inflight_.find(handle);
++      if (it != watch_acl_inflight_.end()) {
++        uint16_t dec = std::min(it->second, completed);
++        it->second -= dec;
++        watch_acl_inflight_total_ =
++                (watch_acl_inflight_total_ >= dec) ? (watch_acl_inflight_total_ - dec) : 0;
++        if (it->second == 0) {
++          watch_acl_inflight_.erase(it);
++        }
++      }
++      if (in_watch && !in_cleanup) {
++        watch_entries.insert(watch_entries.end(), packet.begin() + off, packet.begin() + off + 4);
++        ++watch_count;
++      }
++    } else {
++      stock_entries.insert(stock_entries.end(), packet.begin() + off, packet.begin() + off + 4);
++      ++stock_count;
++    }
++  }
++
++  if (stock_count > 0) {
++    std::vector<uint8_t> stock_evt;
++    stock_evt.reserve(3 + stock_entries.size());
++    stock_evt.push_back(kEvtNumberOfCompletedPackets);
++    stock_evt.push_back(static_cast<uint8_t>(1 + stock_count * 4));
++    stock_evt.push_back(stock_count);
++    stock_evt.insert(stock_evt.end(), stock_entries.begin(), stock_entries.end());
++    work->stock_events.push_back(std::move(stock_evt));
++  }
++  if (watch_count > 0) {
++    std::vector<uint8_t> watch_evt;
++    watch_evt.reserve(3 + watch_entries.size());
++    watch_evt.push_back(kEvtNumberOfCompletedPackets);
++    watch_evt.push_back(static_cast<uint8_t>(1 + watch_count * 4));
++    watch_evt.push_back(watch_count);
++    watch_evt.insert(watch_evt.end(), watch_entries.begin(), watch_entries.end());
++    QueueWatchPacketLocked(kH4Event, watch_evt, /*is_adv_report=*/false, work);
++  }
++}
++
++void HciBackendMux::OnRealAclData(const std::vector<uint8_t>& packet) {
++  OutboundWork work;
++  {
++    std::lock_guard<std::mutex> lock(mu_);
++    if (stop_requested_) {
++      return;
++    }
++    if (packet.size() >= 2) {
++      uint16_t handle = ReadLe16(packet, 0) & 0x0FFF;
++      if (watch_cleanup_disconnect_handles_.count(handle) > 0) {
++        // Handle is being torn down internally; drop residual RX ACL.
++      } else if (watch_conn_handles_.count(handle) > 0) {
++        QueueWatchPacketLocked(kH4Acl, packet, /*is_adv_report=*/false, &work);
++      } else {
++        work.stock_acls.push_back(packet);
++      }
++    } else {
++      work.stock_acls.push_back(packet);
++    }
++  }
++  ExecuteOutbound(std::move(work), /*allow_direct_hal_tx=*/false);
++}
++
++void HciBackendMux::OnRealScoData(const std::vector<uint8_t>& packet) {
++  OutboundWork work;
++  {
++    std::lock_guard<std::mutex> lock(mu_);
++    if (stop_requested_) {
++      return;
++    }
++  }
++  work.stock_scos.push_back(packet);
++  ExecuteOutbound(std::move(work), /*allow_direct_hal_tx=*/false);
++}
++
++void HciBackendMux::OnRealIsoData(const std::vector<uint8_t>& packet) {
++  OutboundWork work;
++  {
++    std::lock_guard<std::mutex> lock(mu_);
++    if (stop_requested_) {
++      return;
++    }
++  }
++  work.stock_isos.push_back(packet);
++  ExecuteOutbound(std::move(work), /*allow_direct_hal_tx=*/false);
++}
++
++uint16_t HciBackendMux::ReadLe16(const std::vector<uint8_t>& buf, size_t offset) {
++  return static_cast<uint16_t>(buf[offset]) | (static_cast<uint16_t>(buf[offset + 1]) << 8);
++}
++
++uint8_t HciBackendMux::ComputeWatchLeReservation(uint8_t total_le_packets) {
++  if (total_le_packets >= 12) {
++    return 5;
++  }
++  if (total_le_packets >= 6) {
++    return static_cast<uint8_t>(std::max<int>(2, total_le_packets / 3));
++  }
++  if (total_le_packets >= 2) {
++    return 1;
++  }
++  return 0;
++}
++
++std::vector<uint8_t> HciBackendMux::BuildCommandComplete(
++        uint16_t opcode, uint8_t status, const std::vector<uint8_t>& extra_params) {
++  std::vector<uint8_t> evt;
++  evt.reserve(6 + extra_params.size());
++  evt.push_back(kEvtCommandComplete);
++  evt.push_back(static_cast<uint8_t>(4 + extra_params.size()));
++  evt.push_back(0x01);
++  evt.push_back(static_cast<uint8_t>(opcode & 0xFF));
++  evt.push_back(static_cast<uint8_t>((opcode >> 8) & 0xFF));
++  evt.push_back(status);
++  evt.insert(evt.end(), extra_params.begin(), extra_params.end());
++  return evt;
++}
++
++std::vector<uint8_t> HciBackendMux::BuildCommandStatus(uint16_t opcode, uint8_t status) {
++  return {
++          kEvtCommandStatus,
++          0x04,
++          status,
++          0x01,
++          static_cast<uint8_t>(opcode & 0xFF),
++          static_cast<uint8_t>((opcode >> 8) & 0xFF),
++  };
++}
++
++std::vector<uint8_t> HciBackendMux::BuildLeSetExtScanEnable(bool enable) {
++  return {
++          static_cast<uint8_t>(kOpLeSetExtScanEnable & 0xFF),
++          static_cast<uint8_t>((kOpLeSetExtScanEnable >> 8) & 0xFF),
++          0x06,
++          static_cast<uint8_t>(enable ? 0x01 : 0x00),
++          0x00,
++          0x00, 0x00,
++          0x00, 0x00,
++  };
++}
++
++std::vector<uint8_t> HciBackendMux::BuildLeSetRandomAddress(
++        const std::array<uint8_t, 6>& addr) {
++  std::vector<uint8_t> cmd = {
++          static_cast<uint8_t>(kOpLeSetRandomAddress & 0xFF),
++          static_cast<uint8_t>((kOpLeSetRandomAddress >> 8) & 0xFF),
++          0x06,
++  };
++  cmd.insert(cmd.end(), addr.begin(), addr.end());
++  return cmd;
++}
++
++std::vector<uint8_t> HciBackendMux::BuildLeCreateConnectionCancel() {
++  return {
++          static_cast<uint8_t>(kOpLeCreateConnectionCancel & 0xFF),
++          static_cast<uint8_t>((kOpLeCreateConnectionCancel >> 8) & 0xFF),
++          0x00,
++  };
++}
++
++std::vector<uint8_t> HciBackendMux::BuildDisconnect(uint16_t handle, uint8_t reason) {
++  return {
++          static_cast<uint8_t>(kOpDisconnect & 0xFF),
++          static_cast<uint8_t>((kOpDisconnect >> 8) & 0xFF),
++          0x03,
++          static_cast<uint8_t>(handle & 0xFF),
++          static_cast<uint8_t>((handle >> 8) & 0x0F),
++          reason,
++  };
++}
++
++std::vector<uint8_t> HciBackendMux::BuildSyntheticLeEnhancedConnCompleteCancel() {
++  std::vector<uint8_t> evt(33, 0x00);
++  evt[0] = kEvtLeMeta;
++  evt[1] = 31;
++  evt[2] = kLeSubEnhancedConnComplete;
++  evt[3] = kErrUnknownConnection;
++  return evt;
++}
++
++}  // namespace bluetooth::hal
+diff --git a/system/gd/hal/hci_backend_mux.h b/system/gd/hal/hci_backend_mux.h
+new file mode 100644
+index 0000000000..c91f25cea4
+--- /dev/null
++++ b/system/gd/hal/hci_backend_mux.h
+@@ -0,0 +1,277 @@
++/*
++ * Copyright (C) 2026 The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++#pragma once
++
++#include <array>
++#include <cstdint>
++#include <deque>
++#include <memory>
++#include <mutex>
++#include <thread>
++#include <unordered_map>
++#include <unordered_set>
++#include <vector>
++
++#include "hal/hci_backend.h"
++
++namespace bluetooth::hal {
++
++// In-ROM HCI Connection-Handle Multiplexer allowing an authorized secondary LE client
++// to share the built-in Bluetooth controller concurrently with Android Bluetooth
++// (A2DP, HFP, PBAP, MAP, iAP2, BLE) without disabling Bluetooth or losing any profiles.
++//
++// Gated via ro.bluetooth.hci_mux=true and caller access controls in
++// BluetoothSocketManagerBinder.
++class HciBackendMux : public HciBackend,
++                      public std::enable_shared_from_this<HciBackendMux> {
++public:
++  // Wraps |real_backend| and marks whether the multiplexer should register as the active global
++  // instance once OnRealInitComplete() runs.
++  static std::shared_ptr<HciBackendMux> Wrap(std::shared_ptr<HciBackend> real_backend,
++                                             bool register_as_active = true);
++
++  // Opens an AF_LOCAL SOCK_STREAM socketpair carrying standard Bluetooth HCI H4 frames
++  // ([0x01 CMD, 0x02 ACL] client->mux; [0x04 EVT, 0x02 ACL] mux->client) attached to the
++  // currently active multiplexer instance. Returns true and populates *out_fd on success.
++  static bool OpenActiveClientFd(int* out_fd);
++
++  // Disconnects any attached Watch client on the active multiplexer and cleans up Watch HCI state
++  // (used on adapter shutdown or explicit client teardown).
++  static void CloseActiveClient();
++
++  explicit HciBackendMux(std::shared_ptr<HciBackend> real_backend);
++  ~HciBackendMux() override;
++
++  HciBackendMux(const HciBackendMux&) = delete;
++  HciBackendMux& operator=(const HciBackendMux&) = delete;
++
++  // Explicitly tears down the multiplexer while |this| is still alive (must be called before
++  // dropping the owning HciBackend reference on BT-OFF). Idempotent.
++  void Shutdown();
++
++  // Opens a client H4 stream FD directly on this instance (also used by host unit tests).
++  bool OpenClientFd(int* out_fd);
++
++  // Disconnects any attached Watch client on this instance and triggers Watch state cleanup.
++  void CloseClient();
++
++  // HciBackend interface (used by Stock Android Bluetooth / HciHalImpl).
++  void initialize(std::shared_ptr<HciBackendCallbacks> callbacks) override;
++  void sendHciCommand(const std::vector<uint8_t>& command) override;
++  void sendAclData(const std::vector<uint8_t>& packet) override;
++  void sendScoData(const std::vector<uint8_t>& packet) override;
++  void sendIsoData(const std::vector<uint8_t>& packet) override;
++
++private:
++  class CallbackBridge;
++
++  enum class CmdOwner {
++    kNone,
++    kInternal,
++    kStock,
++    kWatch,
++  };
++
++  enum class InternalTag {
++    kNone,
++    kPauseScanForCmd,
++    kResumeScanAfterCmd,
++    kCancelStockConnForWatch,
++    kPauseScanForWatchConnect,
++    kSetWatchRandomAddr,
++    kRestoreStockRandomAddr,
++    kRestoreStockScanParams,
++    kRestoreScanAfterWatchConnect,
++    kRearmStockConnect,
++    kCleanupDisconnectWatch,
++    kCleanupCancelWatchConnect,
++  };
++
++  struct PendingCmd {
++    CmdOwner owner = CmdOwner::kNone;
++    uint16_t opcode = 0;
++    std::vector<uint8_t> packet;
++    InternalTag tag = InternalTag::kNone;
++    uint16_t target_handle = 0;
++    bool intended_scan_enable = false;
++    uint64_t bundle_id = 0;
++    bool is_watch_origin = false;
++  };
++
++  struct RealTxItem {
++    enum class Type {
++      kCmd,
++      kAcl,
++    };
++    Type type = Type::kCmd;
++    std::vector<uint8_t> packet;
++  };
++
++  struct OutboundWork {
++    std::vector<std::vector<uint8_t>> direct_real_cmds;
++    std::vector<std::vector<uint8_t>> stock_events;
++    std::vector<std::vector<uint8_t>> stock_acls;
++    std::vector<std::vector<uint8_t>> stock_scos;
++    std::vector<std::vector<uint8_t>> stock_isos;
++    bool wake_io_thread = false;
++  };
++
++  void ExecuteOutbound(OutboundWork&& work, bool allow_direct_hal_tx);
++  void DrainRealTxQueue();
++
++  // Callbacks invoked by CallbackBridge from real_backend_.
++  void OnRealInitComplete();
++  void OnRealHciEvent(const std::vector<uint8_t>& packet);
++  void OnRealAclData(const std::vector<uint8_t>& packet);
++  void OnRealScoData(const std::vector<uint8_t>& packet);
++  void OnRealIsoData(const std::vector<uint8_t>& packet);
++
++  // Watch H4 stream I/O thread and parser.
++  void StartIoThreadLocked();
++  void WakeIoThread();
++  void IoThreadLoop();
++  bool ProcessWatchRxBytes(const uint8_t* data, size_t len);
++  void HandleWatchCommand(const std::vector<uint8_t>& cmd);
++  bool HandleWatchAcl(const std::vector<uint8_t>& acl);
++  void OnWatchDisconnected();
++
++  // Internal locked helpers (never invoke real_backend_ or stock_callbacks_ while holding mu_).
++  void QueueRealTxLocked(RealTxItem::Type type, std::vector<uint8_t> packet, OutboundWork* work);
++  void QueueWatchPacketLocked(uint8_t h4_type, const std::vector<uint8_t>& payload,
++                              bool is_adv_report, OutboundWork* work);
++  size_t CountWatchQueuedCmdsLocked() const;
++  void ReleaseWatchAclInflightForHandleLocked(uint16_t handle);
++  void EnqueueCmdLocked(PendingCmd cmd, OutboundWork* work, bool queue_async_hal_tx);
++  void EnqueueCmdBundleLocked(std::vector<PendingCmd> bundle, OutboundWork* work,
++                              bool queue_async_hal_tx, bool is_watch_origin = false);
++  void PumpNextCmdLocked(OutboundWork* work, bool queue_async_hal_tx);
++  void LaunchDeferredWatchConnectLocked(OutboundWork* work, bool queue_async_hal_tx);
++  void ScheduleRestoreAfterWatchConnectLocked(OutboundWork* work, bool queue_async_hal_tx);
++  void CleanupWatchStateLocked(bool notify_watch, OutboundWork* work, bool queue_async_hal_tx);
++  void HandleCommandCompleteOrStatusLocked(const std::vector<uint8_t>& packet, bool is_status,
++                                           OutboundWork* work);
++  void HandleLeMetaEventLocked(const std::vector<uint8_t>& packet, OutboundWork* work);
++  void HandleNumberOfCompletedPacketsLocked(const std::vector<uint8_t>& packet, OutboundWork* work);
++
++  static PendingCmd MakePendingCmd(CmdOwner owner, uint16_t opcode, std::vector<uint8_t> packet,
++                                   InternalTag tag = InternalTag::kNone,
++                                   uint16_t target_handle = 0);
++  static bool ValidateWatchExtCreateConnection(const std::vector<uint8_t>& cmd);
++  static bool ValidateWatchExtScanParams(const std::vector<uint8_t>& cmd);
++  static uint16_t ReadLe16(const std::vector<uint8_t>& buf, size_t offset);
++  static uint8_t ComputeWatchLeReservation(uint8_t total_le_packets);
++  static std::vector<uint8_t> BuildCommandComplete(uint16_t opcode, uint8_t status,
++                                                   const std::vector<uint8_t>& extra_params = {});
++  static std::vector<uint8_t> BuildCommandStatus(uint16_t opcode, uint8_t status);
++  static std::vector<uint8_t> BuildLeSetExtScanEnable(bool enable);
++  static std::vector<uint8_t> BuildLeSetRandomAddress(const std::array<uint8_t, 6>& addr);
++  static std::vector<uint8_t> BuildLeCreateConnectionCancel();
++  static std::vector<uint8_t> BuildDisconnect(uint16_t handle, uint8_t reason = 0x13);
++  static std::vector<uint8_t> BuildSyntheticLeEnhancedConnCompleteCancel();
++
++  std::mutex hal_tx_mu_;
++  std::shared_ptr<HciBackend> real_backend_;
++  std::shared_ptr<CallbackBridge> callback_bridge_;
++  bool register_as_active_on_init_ = false;
++  bool registered_as_active_ = false;
++
++  std::mutex mu_;
++  bool initialized_ = false;
++  std::shared_ptr<HciBackendCallbacks> stock_callbacks_;
++
++  // Outbound HAL TX queue drained strictly from io_thread_ under hal_tx_mu_ (never under mu_
++  // and never synchronously from inside OnReal* HAL callbacks).
++  std::deque<RealTxItem> real_tx_queue_;
++
++  // Controller capabilities learned passively from Stock initialization.
++  bool has_bd_addr_ = false;
++  std::array<uint8_t, 6> bd_addr_{};
++  uint16_t real_acl_pkt_len_ = 0;
++  uint16_t real_acl_num_pkts_ = 0;
++  uint8_t real_sco_pkt_len_ = 0;
++  uint16_t real_sco_num_pkts_ = 0;
++  uint16_t real_le_pkt_len_ = 0;
++  uint8_t real_le_num_pkts_ = 0;
++  uint8_t watch_le_num_pkts_ = 0;
++  bool le_using_shared_acl_buffer_ = false;
++  bool controller_uses_extended_le_ = true;
++
++  // Serialized HCI command scheduler (strictly 1 in-flight command to real_backend_).
++  CmdOwner inflight_owner_ = CmdOwner::kNone;
++  uint16_t inflight_opcode_ = 0;
++  InternalTag inflight_tag_ = InternalTag::kNone;
++  uint16_t inflight_target_handle_ = 0;
++  bool inflight_intended_scan_enable_ = false;
++  uint64_t next_bundle_id_ = 1;
++  uint64_t active_bundle_id_ = 0;
++  std::deque<PendingCmd> cmd_queue_;
++
++  // Random address coexistence state.
++  bool stock_has_random_addr_ = false;
++  bool stock_random_addr_dirty_ = false;
++  std::array<uint8_t, 6> stock_random_addr_{};
++  bool watch_has_random_addr_ = false;
++  std::array<uint8_t, 6> watch_random_addr_{};
++  bool controller_has_watch_addr_ = false;
++
++  // LE scan coexistence state.
++  bool stock_scan_enabled_ = false;
++  bool watch_scan_enabled_ = false;
++  bool real_scan_enabled_ = false;
++  bool scan_paused_for_watch_connect_ = false;
++  bool watch_modified_scan_params_ = false;
++  bool stock_scan_params_dirty_ = false;
++  std::vector<uint8_t> stock_last_scan_params_;
++  std::vector<uint8_t> stock_last_scan_enable_;
++
++  // LE initiator / connection handle isolation state.
++  bool stock_connect_pending_ = false;
++  bool stock_connect_suspended_ = false;
++  bool awaiting_internal_stock_cancel_evt_ = false;
++  bool stock_cancelled_during_defer_ = false;
++  std::vector<uint8_t> stock_last_create_conn_cmd_;
++
++  bool watch_connect_pending_ = false;
++  bool watch_connect_waiting_cleanup_evt_ = false;
++  std::vector<uint8_t> deferred_watch_connect_cmd_;
++  std::unordered_set<uint16_t> watch_conn_handles_;
++  std::unordered_set<uint16_t> watch_cleanup_disconnect_handles_;
++  std::unordered_map<uint16_t, uint16_t> watch_acl_inflight_;
++  uint16_t watch_acl_inflight_total_ = 0;
++
++  // Watch H4 AF_LOCAL SOCK_STREAM transport state.
++  // Only io_thread_ performs recv/send/close on active_watch_fd_.
++  int wake_pipe_[2] = {-1, -1};
++  int pending_new_watch_fd_ = -1;
++  bool has_pending_new_watch_fd_ = false;
++  bool close_watch_requested_ = false;
++  bool watch_client_attached_ = false;
++  bool io_thread_started_ = false;
++  bool io_thread_failed_ = false;
++  bool stop_requested_ = false;
++  std::thread io_thread_;
++  std::vector<uint8_t> watch_rx_buf_;
++  struct WatchTxFrame {
++    std::vector<uint8_t> bytes;
++    size_t offset = 0;
++    bool is_adv_report = false;
++    bool in_flight = false;
++  };
++  std::deque<WatchTxFrame> watch_tx_queue_;
++};
++
++}  // namespace bluetooth::hal
+diff --git a/system/gd/hal/hci_backend_mux_test.cc b/system/gd/hal/hci_backend_mux_test.cc
+new file mode 100644
+index 0000000000..cb2796b28f
+--- /dev/null
++++ b/system/gd/hal/hci_backend_mux_test.cc
+@@ -0,0 +1,1171 @@
++/*
++ * Copyright (C) 2026 The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++#include "hal/hci_backend_mux.h"
++
++#include <gtest/gtest.h>
++#include <poll.h>
++#include <sys/socket.h>
++#include <unistd.h>
++
++#include <atomic>
++#include <chrono>
++#include <condition_variable>
++#include <cstdint>
++#include <memory>
++#include <mutex>
++#include <vector>
++
++namespace bluetooth::hal {
++namespace {
++
++constexpr uint8_t kH4Cmd = 0x01;
++constexpr uint8_t kH4Acl = 0x02;
++constexpr uint8_t kH4Evt = 0x04;
++
++thread_local int g_in_hal_callback_depth = 0;
++
++uint16_t Le16(const std::vector<uint8_t>& v, size_t off) {
++  return static_cast<uint16_t>(v[off]) | (static_cast<uint16_t>(v[off + 1]) << 8);
++}
++
++std::vector<uint8_t> MakeCmd(uint16_t op, const std::vector<uint8_t>& params = {}) {
++  std::vector<uint8_t> out = {
++          static_cast<uint8_t>(op & 0xFF),
++          static_cast<uint8_t>((op >> 8) & 0xFF),
++          static_cast<uint8_t>(params.size()),
++  };
++  out.insert(out.end(), params.begin(), params.end());
++  return out;
++}
++
++std::vector<uint8_t> MakeExtCreateConn(uint8_t filter_policy, uint8_t own_addr_type,
++                                       uint8_t peer_addr_type,
++                                       const std::array<uint8_t, 6>& peer_addr,
++                                       uint8_t initiating_phys = 0x01) {
++  std::vector<uint8_t> params = {
++          filter_policy,
++          own_addr_type,
++          peer_addr_type,
++          peer_addr[0],
++          peer_addr[1],
++          peer_addr[2],
++          peer_addr[3],
++          peer_addr[4],
++          peer_addr[5],
++          initiating_phys,
++  };
++  for (int bit = 0; bit < 3; ++bit) {
++    if (initiating_phys & (1u << bit)) {
++      // 16 bytes of LE PHY connection parameters.
++      std::vector<uint8_t> phy_params = {
++              0x60, 0x00,  // Scan_Interval
++              0x30, 0x00,  // Scan_Window
++              0x18, 0x00,  // Conn_Interval_Min
++              0x28, 0x00,  // Conn_Interval_Max
++              0x00, 0x00,  // Max_Latency
++              0xC8, 0x00,  // Supervision_Timeout
++              0x00, 0x00,  // Min_CE_Length
++              0x00, 0x00,  // Max_CE_Length
++      };
++      params.insert(params.end(), phy_params.begin(), phy_params.end());
++    }
++  }
++  return MakeCmd(0x2043, params);
++}
++
++std::vector<uint8_t> MakeCmdComplete(uint16_t op, uint8_t status,
++                                     const std::vector<uint8_t>& extra = {}) {
++  std::vector<uint8_t> evt = {
++          0x0E,
++          static_cast<uint8_t>(4 + extra.size()),
++          0x01,
++          static_cast<uint8_t>(op & 0xFF),
++          static_cast<uint8_t>((op >> 8) & 0xFF),
++          status,
++  };
++  evt.insert(evt.end(), extra.begin(), extra.end());
++  return evt;
++}
++
++std::vector<uint8_t> MakeCmdStatus(uint16_t op, uint8_t status) {
++  return {
++          0x0F,
++          0x04,
++          status,
++          0x01,
++          static_cast<uint8_t>(op & 0xFF),
++          static_cast<uint8_t>((op >> 8) & 0xFF),
++  };
++}
++
++std::vector<uint8_t> MakeLeEnhancedConnComplete(uint8_t status, uint16_t handle, uint8_t role) {
++  std::vector<uint8_t> evt(33, 0x00);
++  evt[0] = 0x3E;
++  evt[1] = 31;
++  evt[2] = 0x0A;
++  evt[3] = status;
++  evt[4] = static_cast<uint8_t>(handle & 0xFF);
++  evt[5] = static_cast<uint8_t>((handle >> 8) & 0x0F);
++  evt[6] = role;
++  return evt;
++}
++
++std::vector<uint8_t> MakeExtAdvReport(uint8_t tag_byte) {
++  return {0x3E, 0x06, 0x0D, 0x01, 0x13, 0x00, 0x01, tag_byte};
++}
++
++std::vector<uint8_t> MakeAcl(uint16_t handle, const std::vector<uint8_t>& payload,
++                             uint8_t flags_nibble = 0x02) {
++  std::vector<uint8_t> acl = {
++          static_cast<uint8_t>(handle & 0xFF),
++          static_cast<uint8_t>(((handle >> 8) & 0x0F) | ((flags_nibble & 0x0F) << 4)),
++          static_cast<uint8_t>(payload.size() & 0xFF),
++          static_cast<uint8_t>((payload.size() >> 8) & 0xFF),
++  };
++  acl.insert(acl.end(), payload.begin(), payload.end());
++  return acl;
++}
++
++bool WriteAll(int fd, const uint8_t* data, size_t len) {
++  size_t written = 0;
++  while (written < len) {
++    ssize_t n = send(fd, data + written, len - written, MSG_NOSIGNAL);
++    if (n <= 0) {
++      return false;
++    }
++    written += static_cast<size_t>(n);
++  }
++  return true;
++}
++
++bool SendWatchH4(int fd, uint8_t type, const std::vector<uint8_t>& payload) {
++  std::vector<uint8_t> frame;
++  frame.reserve(1 + payload.size());
++  frame.push_back(type);
++  frame.insert(frame.end(), payload.begin(), payload.end());
++  return WriteAll(fd, frame.data(), frame.size());
++}
++
++bool ReadExactTimeout(int fd, uint8_t* dst, size_t len, int timeout_ms) {
++  size_t got = 0;
++  auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
++  while (got < len) {
++    auto now = std::chrono::steady_clock::now();
++    if (now >= deadline) {
++      return false;
++    }
++    int rem = static_cast<int>(
++            std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count());
++    struct pollfd pfd = {fd, POLLIN, 0};
++    int rc = poll(&pfd, 1, std::max(1, rem));
++    if (rc <= 0) {
++      return false;
++    }
++    ssize_t n = recv(fd, dst + got, len - got, 0);
++    if (n <= 0) {
++      return false;
++    }
++    got += static_cast<size_t>(n);
++  }
++  return true;
++}
++
++bool WaitForSocketEof(int fd, int timeout_ms = 2000) {
++  auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
++  uint8_t buf[256];
++  while (true) {
++    auto now = std::chrono::steady_clock::now();
++    if (now >= deadline) {
++      return false;
++    }
++    int rem = static_cast<int>(
++            std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count());
++    struct pollfd pfd = {fd, POLLIN, 0};
++    int rc = poll(&pfd, 1, std::max(1, rem));
++    if (rc <= 0) {
++      return false;
++    }
++    ssize_t n = recv(fd, buf, sizeof(buf), MSG_DONTWAIT);
++    if (n == 0) {
++      return true;
++    }
++    if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
++      return true;
++    }
++  }
++}
++
++bool RecvWatchH4(int fd, uint8_t* out_type, std::vector<uint8_t>* out_payload,
++                 int timeout_ms = 2000) {
++  uint8_t type = 0;
++  if (!ReadExactTimeout(fd, &type, 1, timeout_ms)) {
++    return false;
++  }
++  *out_type = type;
++  if (type == kH4Evt) {
++    uint8_t hdr[2];
++    if (!ReadExactTimeout(fd, hdr, 2, timeout_ms)) {
++      return false;
++    }
++    out_payload->resize(2 + hdr[1]);
++    (*out_payload)[0] = hdr[0];
++    (*out_payload)[1] = hdr[1];
++    if (hdr[1] > 0 && !ReadExactTimeout(fd, out_payload->data() + 2, hdr[1], timeout_ms)) {
++      return false;
++    }
++    return true;
++  }
++  if (type == kH4Acl) {
++    uint8_t hdr[4];
++    if (!ReadExactTimeout(fd, hdr, 4, timeout_ms)) {
++      return false;
++    }
++    uint16_t dlen = static_cast<uint16_t>(hdr[2]) | (static_cast<uint16_t>(hdr[3]) << 8);
++    out_payload->resize(4 + dlen);
++    std::copy(hdr, hdr + 4, out_payload->begin());
++    if (dlen > 0 && !ReadExactTimeout(fd, out_payload->data() + 4, dlen, timeout_ms)) {
++      return false;
++    }
++    return true;
++  }
++  return false;
++}
++
++class FakeHciBackend : public HciBackend {
++public:
++  void initialize(std::shared_ptr<HciBackendCallbacks> cb) override {
++    cb_ = std::move(cb);
++    if (!defer_init_complete_) {
++      CompleteInit();
++    }
++  }
++
++  void CompleteInit() {
++    ++g_in_hal_callback_depth;
++    cb_->initializationComplete();
++    --g_in_hal_callback_depth;
++  }
++
++  void sendHciCommand(const std::vector<uint8_t>& cmd) override {
++    if (g_in_hal_callback_depth > 0) {
++      reentrant_calls_.fetch_add(1);
++    }
++    std::vector<std::vector<uint8_t>> auto_events;
++    {
++      std::lock_guard<std::mutex> lock(mu_);
++      sent_cmds_.push_back(cmd);
++      if (auto_respond_ && cmd.size() >= 3) {
++        uint16_t op = Le16(cmd, 0);
++        if (op == 0x2043 || op == 0x200D || op == 0x0406 || op == 0x2019 || op == 0x2032) {
++          if (op == 0x0406 && fail_disconnect_) {
++            auto_events.push_back(MakeCmdStatus(op, 0x02));
++          } else {
++            auto_events.push_back(MakeCmdStatus(op, 0x00));
++            if (op == 0x0406 && cmd.size() >= 5 && auto_disconnect_event_) {
++              uint16_t h = Le16(cmd, 3) & 0x0FFF;
++              auto_events.push_back({0x05, 0x04, 0x00, static_cast<uint8_t>(h & 0xFF),
++                                     static_cast<uint8_t>((h >> 8) & 0x0F), 0x16});
++            }
++          }
++        } else if (op == 0x200E) {
++          auto_events.push_back(MakeCmdComplete(op, 0x00));
++          if (auto_cancel_conn_event_) {
++            auto_events.push_back(MakeLeEnhancedConnComplete(0x02, 0x0000, 0x00));
++          }
++        } else if (op == 0x2060) {
++          // Simulate BCM4389: LE pkt len = 251 (0x00FB), 15 LE packets, ISO len = 968, 24 ISO pkts
++          auto_events.push_back(MakeCmdComplete(op, 0x00, {0xFB, 0x00, 15, 0xC8, 0x03, 24}));
++        } else if (op == 0x1005) {
++          // Simulate BCM4389: ACL len = 1021, SCO len = 60, 12 ACL pkts, 1 SCO pkt
++          auto_events.push_back(MakeCmdComplete(op, 0x00, {0xFD, 0x03, 60, 12, 0x00, 1, 0x00}));
++        } else if (op == 0x1009) {
++          auto_events.push_back(MakeCmdComplete(op, 0x00, {0x2E, 0x2C, 0x44, 0x33, 0x22, 0x11}));
++        } else if (op == 0x2003) {
++          auto_events.push_back(
++                  MakeCmdComplete(op, 0x00, {0xFF, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00}));
++        } else {
++          auto_events.push_back(MakeCmdComplete(op, 0x00));
++        }
++      }
++      cv_.notify_all();
++    }
++    for (const auto& evt : auto_events) {
++      InjectEvent(evt);
++    }
++  }
++
++  void sendAclData(const std::vector<uint8_t>& acl) override {
++    if (g_in_hal_callback_depth > 0) {
++      reentrant_calls_.fetch_add(1);
++    }
++    std::lock_guard<std::mutex> lock(mu_);
++    sent_acls_.push_back(acl);
++    cv_.notify_all();
++  }
++
++  void sendScoData(const std::vector<uint8_t>&) override {}
++  void sendIsoData(const std::vector<uint8_t>&) override {}
++
++  void InjectEvent(const std::vector<uint8_t>& evt) {
++    ++g_in_hal_callback_depth;
++    cb_->hciEventReceived(evt);
++    --g_in_hal_callback_depth;
++  }
++
++  void InjectAcl(const std::vector<uint8_t>& acl) {
++    ++g_in_hal_callback_depth;
++    cb_->aclDataReceived(acl);
++    --g_in_hal_callback_depth;
++  }
++
++  bool WaitForCmdCount(size_t expected, int timeout_ms = 2000) {
++    std::unique_lock<std::mutex> lock(mu_);
++    return cv_.wait_for(lock, std::chrono::milliseconds(timeout_ms),
++                        [&]() { return sent_cmds_.size() >= expected; });
++  }
++
++  bool WaitForOpcode(uint16_t opcode, size_t start_index = 0, int timeout_ms = 2000) {
++    std::unique_lock<std::mutex> lock(mu_);
++    return cv_.wait_for(lock, std::chrono::milliseconds(timeout_ms), [&]() {
++      for (size_t i = start_index; i < sent_cmds_.size(); ++i) {
++        if (sent_cmds_[i].size() >= 2 && Le16(sent_cmds_[i], 0) == opcode) {
++          return true;
++        }
++      }
++      return false;
++    });
++  }
++
++  bool WaitForAclCount(size_t expected, int timeout_ms = 2000) {
++    std::unique_lock<std::mutex> lock(mu_);
++    return cv_.wait_for(lock, std::chrono::milliseconds(timeout_ms),
++                        [&]() { return sent_acls_.size() >= expected; });
++  }
++
++  std::vector<std::vector<uint8_t>> SentCmds() {
++    std::lock_guard<std::mutex> lock(mu_);
++    return sent_cmds_;
++  }
++
++  std::vector<std::vector<uint8_t>> SentAcls() {
++    std::lock_guard<std::mutex> lock(mu_);
++    return sent_acls_;
++  }
++
++  void ClearRecorded() {
++    std::lock_guard<std::mutex> lock(mu_);
++    sent_cmds_.clear();
++    sent_acls_.clear();
++  }
++
++  int ReentrantCallCount() const { return reentrant_calls_.load(); }
++
++  bool defer_init_complete_ = false;
++  bool auto_respond_ = true;
++  bool auto_cancel_conn_event_ = true;
++  bool auto_disconnect_event_ = true;
++  bool fail_disconnect_ = false;
++
++private:
++  std::shared_ptr<HciBackendCallbacks> cb_;
++  std::mutex mu_;
++  std::condition_variable cv_;
++  std::vector<std::vector<uint8_t>> sent_cmds_;
++  std::vector<std::vector<uint8_t>> sent_acls_;
++  std::atomic<int> reentrant_calls_{0};
++};
++
++class RecordingStockCallbacks : public HciBackendCallbacks {
++public:
++  void initializationComplete() override { init_done_ = true; }
++  void hciEventReceived(const std::vector<uint8_t>& evt) override {
++    std::lock_guard<std::mutex> lock(mu_);
++    events_.push_back(evt);
++    cv_.notify_all();
++  }
++  void aclDataReceived(const std::vector<uint8_t>& acl) override {
++    std::lock_guard<std::mutex> lock(mu_);
++    acls_.push_back(acl);
++    cv_.notify_all();
++  }
++  void scoDataReceived(const std::vector<uint8_t>&) override {}
++  void isoDataReceived(const std::vector<uint8_t>&) override {}
++
++  bool WaitForEventCount(size_t expected, int timeout_ms = 2000) {
++    std::unique_lock<std::mutex> lock(mu_);
++    return cv_.wait_for(lock, std::chrono::milliseconds(timeout_ms),
++                        [&]() { return events_.size() >= expected; });
++  }
++
++  bool WaitForAclCount(size_t expected, int timeout_ms = 2000) {
++    std::unique_lock<std::mutex> lock(mu_);
++    return cv_.wait_for(lock, std::chrono::milliseconds(timeout_ms),
++                        [&]() { return acls_.size() >= expected; });
++  }
++
++  std::vector<std::vector<uint8_t>> Events() {
++    std::lock_guard<std::mutex> lock(mu_);
++    return events_;
++  }
++  std::vector<std::vector<uint8_t>> Acls() {
++    std::lock_guard<std::mutex> lock(mu_);
++    return acls_;
++  }
++  void Clear() {
++    std::lock_guard<std::mutex> lock(mu_);
++    events_.clear();
++    acls_.clear();
++  }
++
++  bool init_done_ = false;
++
++private:
++  std::mutex mu_;
++  std::condition_variable cv_;
++  std::vector<std::vector<uint8_t>> events_;
++  std::vector<std::vector<uint8_t>> acls_;
++};
++
++class HciBackendMuxTest : public ::testing::Test {
++protected:
++  void SetUp() override {
++    fake_ = std::make_shared<FakeHciBackend>();
++    stock_cb_ = std::make_shared<RecordingStockCallbacks>();
++    mux_ = HciBackendMux::Wrap(fake_, /*register_as_active=*/false);
++    mux_->initialize(stock_cb_);
++    ASSERT_TRUE(stock_cb_->init_done_);
++
++    // Run Stock controller boot queries (matches BCM4389).
++    mux_->sendHciCommand(MakeCmd(0x0C03));  // HCI_Reset
++    mux_->sendHciCommand(MakeCmd(0x1009));  // Read_BD_ADDR
++    mux_->sendHciCommand(MakeCmd(0x1005));  // Read_Buffer_Size
++    mux_->sendHciCommand(MakeCmd(0x2060));  // LE_Read_Buffer_Size_V2
++    ASSERT_TRUE(stock_cb_->WaitForEventCount(4));
++  }
++
++  void TearDown() override {
++    if (watch_fd_ >= 0) {
++      close(watch_fd_);
++      watch_fd_ = -1;
++    }
++    if (mux_) {
++      mux_->Shutdown();
++      mux_.reset();
++    }
++    EXPECT_EQ(fake_->ReentrantCallCount(), 0);
++  }
++
++  void OpenWatch() {
++    ASSERT_TRUE(mux_->OpenClientFd(&watch_fd_));
++    ASSERT_GE(watch_fd_, 0);
++  }
++
++  std::shared_ptr<FakeHciBackend> fake_;
++  std::shared_ptr<RecordingStockCallbacks> stock_cb_;
++  std::shared_ptr<HciBackendMux> mux_;
++  int watch_fd_ = -1;
++};
++
++TEST_F(HciBackendMuxTest, PartitionsLeBuffersAndVirtualizesWatchResetAndLegacyLe) {
++  auto stock_evts = stock_cb_->Events();
++  ASSERT_EQ(stock_evts.size(), 4u);
++  ASSERT_EQ(Le16(stock_evts[3], 3), 0x2060);
++  EXPECT_EQ(stock_evts[3][8], 10);
++
++  OpenWatch();
++  fake_->ClearRecorded();
++  stock_cb_->Clear();
++
++  ASSERT_TRUE(SendWatchH4(watch_fd_, kH4Cmd, MakeCmd(0x0C03)));
++  uint8_t type = 0;
++  std::vector<uint8_t> evt;
++  ASSERT_TRUE(RecvWatchH4(watch_fd_, &type, &evt));
++  EXPECT_EQ(type, kH4Evt);
++  EXPECT_EQ(evt[0], 0x0E);
++  EXPECT_EQ(Le16(evt, 3), 0x0C03);
++  EXPECT_EQ(evt[5], 0x00);
++  EXPECT_TRUE(fake_->SentCmds().empty());
++
++  ASSERT_TRUE(SendWatchH4(watch_fd_, kH4Cmd, MakeCmd(0x2002)));
++  ASSERT_TRUE(RecvWatchH4(watch_fd_, &type, &evt));
++  EXPECT_EQ(Le16(evt, 3), 0x2002);
++  EXPECT_EQ(evt[5], 0x00);
++  EXPECT_EQ(Le16(evt, 6), 251);
++  EXPECT_EQ(evt[8], 5);
++  EXPECT_TRUE(fake_->SentCmds().empty());
++
++  ASSERT_TRUE(SendWatchH4(watch_fd_, kH4Cmd, MakeCmd(0x2060)));
++  ASSERT_TRUE(RecvWatchH4(watch_fd_, &type, &evt));
++  EXPECT_EQ(Le16(evt, 3), 0x2060);
++  EXPECT_EQ(evt[5], 0x00);
++  EXPECT_EQ(Le16(evt, 6), 251);
++  EXPECT_EQ(evt[8], 5);
++  EXPECT_EQ(Le16(evt, 9), 0);
++  EXPECT_EQ(evt[11], 0);
++  EXPECT_TRUE(fake_->SentCmds().empty());
++
++  ASSERT_TRUE(SendWatchH4(watch_fd_, kH4Cmd, MakeCmd(0x1009)));
++  ASSERT_TRUE(RecvWatchH4(watch_fd_, &type, &evt));
++  EXPECT_EQ(Le16(evt, 3), 0x1009);
++  EXPECT_EQ(evt[5], 0x00);
++  EXPECT_EQ(evt[6], 0x2E);
++  EXPECT_TRUE(fake_->SentCmds().empty());
++
++  ASSERT_TRUE(SendWatchH4(watch_fd_, kH4Cmd,
++                          MakeCmd(0x200B, {0x01, 0x60, 0x00, 0x60, 0x00, 0x01, 0x00})));
++  ASSERT_TRUE(RecvWatchH4(watch_fd_, &type, &evt));
++  EXPECT_EQ(Le16(evt, 3), 0x200B);
++  EXPECT_EQ(evt[5], 0x0C);
++  EXPECT_TRUE(fake_->SentCmds().empty());
++}
++
++TEST_F(HciBackendMuxTest, MultiplexesExtendedScanAndProtectsStockRandomAddressRotation) {
++  OpenWatch();
++  fake_->ClearRecorded();
++  stock_cb_->Clear();
++
++  ASSERT_TRUE(SendWatchH4(watch_fd_, kH4Cmd,
++                          MakeCmd(0x2041, {0x01, 0x00, 0x01, 0x01, 0x60, 0x00, 0x60, 0x00})));
++  uint8_t type = 0;
++  std::vector<uint8_t> evt;
++  ASSERT_TRUE(RecvWatchH4(watch_fd_, &type, &evt));
++  EXPECT_EQ(Le16(evt, 3), 0x2041);
++  EXPECT_EQ(evt[5], 0x00);
++
++  ASSERT_TRUE(SendWatchH4(watch_fd_, kH4Cmd,
++                          MakeCmd(0x2042, {0x01, 0x00, 0x00, 0x00, 0x00, 0x00})));
++  ASSERT_TRUE(RecvWatchH4(watch_fd_, &type, &evt));
++  EXPECT_EQ(Le16(evt, 3), 0x2042);
++  EXPECT_EQ(evt[5], 0x00);
++
++  fake_->InjectEvent(MakeExtAdvReport(0xAA));
++  ASSERT_TRUE(RecvWatchH4(watch_fd_, &type, &evt));
++  EXPECT_EQ(evt[0], 0x3E);
++  EXPECT_EQ(evt[2], 0x0D);
++  EXPECT_EQ(evt[7], 0xAA);
++  EXPECT_TRUE(stock_cb_->Events().empty());
++
++  fake_->ClearRecorded();
++  mux_->sendHciCommand(MakeCmd(0x2005, {0x11, 0x22, 0x33, 0x44, 0x55, 0xC1}));
++  ASSERT_TRUE(fake_->WaitForCmdCount(3));
++  ASSERT_TRUE(stock_cb_->WaitForEventCount(1));
++  auto cmds = fake_->SentCmds();
++  ASSERT_EQ(cmds.size(), 3u);
++  EXPECT_EQ(Le16(cmds[0], 0), 0x2042);
++  EXPECT_EQ(cmds[0][3], 0x00);
++  EXPECT_EQ(Le16(cmds[1], 0), 0x2005);
++  EXPECT_EQ(Le16(cmds[2], 0), 0x2042);
++  EXPECT_EQ(cmds[2][3], 0x01);
++  ASSERT_EQ(stock_cb_->Events().size(), 1u);
++  EXPECT_EQ(Le16(stock_cb_->Events()[0], 3), 0x2005);
++  EXPECT_EQ(stock_cb_->Events()[0][5], 0x00);
++  EXPECT_EQ(fake_->ReentrantCallCount(), 0);
++
++  stock_cb_->Clear();
++  mux_->sendHciCommand(MakeCmd(0x2042, {0x01, 0x01, 0x00, 0x00, 0x00, 0x00}));
++  ASSERT_EQ(stock_cb_->Events().size(), 1u);
++  EXPECT_EQ(Le16(stock_cb_->Events()[0], 3), 0x2042);
++
++  stock_cb_->Clear();
++  fake_->InjectEvent(MakeExtAdvReport(0xBB));
++  ASSERT_TRUE(RecvWatchH4(watch_fd_, &type, &evt));
++  EXPECT_EQ(evt[7], 0xBB);
++  ASSERT_EQ(stock_cb_->Events().size(), 1u);
++  EXPECT_EQ(stock_cb_->Events()[0][7], 0xBB);
++}
++
++TEST_F(HciBackendMuxTest, AtomicWatchConnectSwapsAddrSuspendsStockAutoConnectAndIsolatesHandles) {
++  OpenWatch();
++
++  mux_->sendHciCommand(MakeCmd(0x2005, {0x01, 0x02, 0x03, 0x04, 0x05, 0xC0}));
++  mux_->sendHciCommand(MakeCmd(0x2042, {0x01, 0x00, 0x00, 0x00, 0x00, 0x00}));
++  std::vector<uint8_t> stock_conn =
++          MakeExtCreateConn(0x01, 0x01, 0x00, {0, 0, 0, 0, 0, 0}, 0x01);
++  mux_->sendHciCommand(stock_conn);
++
++  ASSERT_TRUE(SendWatchH4(watch_fd_, kH4Cmd,
++                          MakeCmd(0x2005, {0xA1, 0xA2, 0xA3, 0xA4, 0xA5, 0xC2})));
++  uint8_t type = 0;
++  std::vector<uint8_t> evt;
++  ASSERT_TRUE(RecvWatchH4(watch_fd_, &type, &evt));
++  EXPECT_EQ(Le16(evt, 3), 0x2005);
++  EXPECT_EQ(evt[5], 0x00);
++
++  fake_->ClearRecorded();
++  stock_cb_->Clear();
++
++  std::vector<uint8_t> watch_conn =
++          MakeExtCreateConn(0x00, 0x01, 0x01, {0xDE, 0xAD, 0xBE, 0xEF, 0x01, 0x02}, 0x01);
++  ASSERT_TRUE(SendWatchH4(watch_fd_, kH4Cmd, watch_conn));
++  ASSERT_TRUE(RecvWatchH4(watch_fd_, &type, &evt));
++  EXPECT_EQ(evt[0], 0x0F);
++  EXPECT_EQ(Le16(evt, 4), 0x2043);
++  EXPECT_EQ(evt[2], 0x00);
++
++  ASSERT_TRUE(fake_->WaitForCmdCount(4));
++  auto cmds = fake_->SentCmds();
++  ASSERT_EQ(cmds.size(), 4u);
++  EXPECT_EQ(Le16(cmds[0], 0), 0x200E);
++  EXPECT_EQ(Le16(cmds[1], 0), 0x2042);
++  EXPECT_EQ(cmds[1][3], 0x00);
++  EXPECT_EQ(Le16(cmds[2], 0), 0x2005);
++  EXPECT_EQ(cmds[2][8], 0xC2);
++  EXPECT_EQ(Le16(cmds[3], 0), 0x2043);
++  EXPECT_TRUE(stock_cb_->Events().empty());
++
++  // Incoming Peripheral connection (role == 0x01) during Watch connect -> goes to Stock!
++  fake_->InjectEvent(MakeLeEnhancedConnComplete(0x00, 0x0010, /*role=*/0x01));
++  ASSERT_EQ(stock_cb_->Events().size(), 1u);
++  EXPECT_EQ(Le16(stock_cb_->Events()[0], 4), 0x0010);
++
++  fake_->ClearRecorded();
++  stock_cb_->Clear();
++  fake_->InjectEvent(MakeLeEnhancedConnComplete(0x00, 0x0042, /*role=*/0x00));
++
++  ASSERT_TRUE(RecvWatchH4(watch_fd_, &type, &evt));
++  EXPECT_EQ(evt[0], 0x3E);
++  EXPECT_EQ(evt[2], 0x0A);
++  EXPECT_EQ(Le16(evt, 4), 0x0042);
++  EXPECT_TRUE(stock_cb_->Events().empty());
++
++  ASSERT_TRUE(fake_->WaitForCmdCount(3));
++  cmds = fake_->SentCmds();
++  ASSERT_EQ(cmds.size(), 3u);
++  EXPECT_EQ(Le16(cmds[0], 0), 0x2005);
++  EXPECT_EQ(cmds[0][8], 0xC0);
++  EXPECT_EQ(Le16(cmds[1], 0), 0x2042);
++  EXPECT_EQ(cmds[1][3], 0x01);
++  EXPECT_EQ(Le16(cmds[2], 0), 0x2043);
++
++  fake_->InjectAcl(MakeAcl(0x0010, {0x01, 0x02}));
++  fake_->InjectAcl(MakeAcl(0x0042, {0xAA, 0xBB}));
++  ASSERT_EQ(stock_cb_->Acls().size(), 1u);
++  EXPECT_EQ(Le16(stock_cb_->Acls()[0], 0) & 0x0FFF, 0x0010);
++
++  ASSERT_TRUE(RecvWatchH4(watch_fd_, &type, &evt));
++  EXPECT_EQ(type, kH4Acl);
++  EXPECT_EQ(Le16(evt, 0) & 0x0FFF, 0x0042);
++
++  stock_cb_->Clear();
++  fake_->InjectEvent({0x13, 0x09, 0x02, 0x10, 0x00, 0x02, 0x00, 0x42, 0x00, 0x03, 0x00});
++  ASSERT_EQ(stock_cb_->Events().size(), 1u);
++  EXPECT_EQ(stock_cb_->Events()[0][0], 0x13);
++  EXPECT_EQ(stock_cb_->Events()[0][2], 0x01);
++  EXPECT_EQ(Le16(stock_cb_->Events()[0], 3), 0x0010);
++  EXPECT_EQ(Le16(stock_cb_->Events()[0], 5), 0x0002);
++
++  ASSERT_TRUE(RecvWatchH4(watch_fd_, &type, &evt));
++  EXPECT_EQ(type, kH4Evt);
++  EXPECT_EQ(evt[0], 0x13);
++  EXPECT_EQ(evt[2], 0x01);
++  EXPECT_EQ(Le16(evt, 3), 0x0042);
++  EXPECT_EQ(Le16(evt, 5), 0x0003);
++
++  fake_->ClearRecorded();
++  ASSERT_TRUE(SendWatchH4(watch_fd_, kH4Cmd, MakeCmd(0x0406, {0x10, 0x00, 0x13})));
++  ASSERT_TRUE(RecvWatchH4(watch_fd_, &type, &evt));
++  EXPECT_EQ(evt[0], 0x0F);
++  EXPECT_EQ(evt[2], 0x02);
++  EXPECT_TRUE(fake_->SentCmds().empty());
++
++  ASSERT_TRUE(SendWatchH4(watch_fd_, kH4Acl, MakeAcl(0x0010, {0xDE, 0xAD})));
++  ASSERT_TRUE(SendWatchH4(watch_fd_, kH4Acl, MakeAcl(0x0042, {0xCA, 0xFE})));
++  ASSERT_TRUE(fake_->WaitForAclCount(1));
++  EXPECT_EQ(Le16(fake_->SentAcls()[0], 0) & 0x0FFF, 0x0042);
++}
++
++TEST_F(HciBackendMuxTest, StockCancelsSuspendedAutoConnectDuringWatchConnectCleanly) {
++  OpenWatch();
++
++  mux_->sendHciCommand(MakeCmd(0x2005, {0x01, 0x02, 0x03, 0x04, 0x05, 0xC0}));
++  mux_->sendHciCommand(MakeExtCreateConn(0x01, 0x01, 0x00, {0, 0, 0, 0, 0, 0}, 0x01));
++
++  ASSERT_TRUE(SendWatchH4(watch_fd_, kH4Cmd,
++                          MakeExtCreateConn(0x00, 0x01, 0x01, {1, 2, 3, 4, 5, 6}, 0x01)));
++  uint8_t type = 0;
++  std::vector<uint8_t> evt;
++  ASSERT_TRUE(RecvWatchH4(watch_fd_, &type, &evt));
++  EXPECT_EQ(evt[0], 0x0F);
++
++  // While Watch connect is pending, Stock cancels its suspended auto-connect!
++  fake_->ClearRecorded();
++  stock_cb_->Clear();
++  mux_->sendHciCommand(MakeCmd(0x200E));
++  auto stock_evts = stock_cb_->Events();
++  ASSERT_EQ(stock_evts.size(), 2u);
++  EXPECT_EQ(stock_evts[0][0], 0x0E);
++  EXPECT_EQ(Le16(stock_evts[0], 3), 0x200E);
++  EXPECT_EQ(stock_evts[0][5], 0x00);
++  EXPECT_EQ(stock_evts[1][0], 0x3E);
++  EXPECT_EQ(stock_evts[1][2], 0x0A);
++  EXPECT_EQ(stock_evts[1][3], 0x02);
++  // Real controller was NOT touched!
++  EXPECT_TRUE(fake_->SentCmds().empty());
++
++  // Now Watch completes -> Stock auto-connect MUST NOT be re-armed!
++  fake_->InjectEvent(MakeLeEnhancedConnComplete(0x00, 0x0055, 0x00));
++  ASSERT_TRUE(RecvWatchH4(watch_fd_, &type, &evt));
++  EXPECT_EQ(Le16(evt, 4), 0x0055);
++  // Wait briefly for restore bundle (if any) to drain.
++  std::this_thread::sleep_for(std::chrono::milliseconds(50));
++  for (const auto& c : fake_->SentCmds()) {
++    EXPECT_NE(Le16(c, 0), 0x2043);
++  }
++}
++
++TEST_F(HciBackendMuxTest, WatchClientCrashCleansUpHandleAndScanAutomatically) {
++  OpenWatch();
++  ASSERT_TRUE(SendWatchH4(watch_fd_, kH4Cmd,
++                          MakeCmd(0x2042, {0x01, 0x00, 0x00, 0x00, 0x00, 0x00})));
++  uint8_t type = 0;
++  std::vector<uint8_t> evt;
++  ASSERT_TRUE(RecvWatchH4(watch_fd_, &type, &evt));
++
++  ASSERT_TRUE(SendWatchH4(watch_fd_, kH4Cmd,
++                          MakeExtCreateConn(0x00, 0x01, 0x01, {1, 2, 3, 4, 5, 6}, 0x01)));
++  ASSERT_TRUE(RecvWatchH4(watch_fd_, &type, &evt));
++  fake_->InjectEvent(MakeLeEnhancedConnComplete(0x00, 0x0077, 0x00));
++  ASSERT_TRUE(RecvWatchH4(watch_fd_, &type, &evt));
++  EXPECT_EQ(Le16(evt, 4), 0x0077);
++
++  fake_->ClearRecorded();
++  stock_cb_->Clear();
++
++  close(watch_fd_);
++  watch_fd_ = -1;
++
++  ASSERT_TRUE(fake_->WaitForOpcode(0x0406));
++  auto cmds = fake_->SentCmds();
++  bool saw_scan_off = false;
++  bool saw_disconnect_77 = false;
++  for (const auto& c : cmds) {
++    if (Le16(c, 0) == 0x2042 && c[3] == 0x00) {
++      saw_scan_off = true;
++    }
++    if (Le16(c, 0) == 0x0406 && (Le16(c, 3) & 0x0FFF) == 0x0077) {
++      saw_disconnect_77 = true;
++    }
++  }
++  EXPECT_TRUE(saw_scan_off);
++  EXPECT_TRUE(saw_disconnect_77);
++  EXPECT_TRUE(stock_cb_->Events().empty());
++}
++
++TEST(HciBackendMuxLifecycleTest, PreInitRegistrationGuardAndShutdownTeardownSafety) {
++  auto fake = std::make_shared<FakeHciBackend>();
++  fake->defer_init_complete_ = true;
++  auto stock_cb = std::make_shared<RecordingStockCallbacks>();
++  auto mux = HciBackendMux::Wrap(fake, /*register_as_active=*/true);
++
++  int fd = -1;
++  // Must NOT register as active before initialize() + OnRealInitComplete().
++  EXPECT_FALSE(HciBackendMux::OpenActiveClientFd(&fd));
++  EXPECT_EQ(fd, -1);
++
++  mux->initialize(stock_cb);
++  EXPECT_FALSE(HciBackendMux::OpenActiveClientFd(&fd));
++  EXPECT_FALSE(mux->OpenClientFd(&fd));
++
++  fake->CompleteInit();
++  EXPECT_TRUE(stock_cb->init_done_);
++
++  ASSERT_TRUE(HciBackendMux::OpenActiveClientFd(&fd));
++  ASSERT_GE(fd, 0);
++
++  // CloseActiveClient revokes active Watch socket cleanly.
++  HciBackendMux::CloseActiveClient();
++  EXPECT_TRUE(WaitForSocketEof(fd));
++  close(fd);
++  fd = -1;
++
++  // Can re-open while active, then Shutdown tears down safely and unregisters g_active_mux.
++  ASSERT_TRUE(HciBackendMux::OpenActiveClientFd(&fd));
++  ASSERT_GE(fd, 0);
++
++  mux->Shutdown();
++  EXPECT_TRUE(WaitForSocketEof(fd));
++  close(fd);
++  fd = -1;
++
++  EXPECT_FALSE(HciBackendMux::OpenActiveClientFd(&fd));
++  // Post-Shutdown calls and repeated Shutdown() must be safe no-ops.
++  mux->sendHciCommand(MakeCmd(0x1009));
++  mux->sendAclData(MakeAcl(0x0010, {0x01}));
++  fake->InjectEvent(MakeExtAdvReport(0x11));
++  mux->Shutdown();
++  EXPECT_EQ(fake->ReentrantCallCount(), 0);
++}
++
++TEST_F(HciBackendMuxTest, EnforcesWatchAclCreditsPacketLengthBcFlagAndNoFakeCredits) {
++  // Verify uninitialized buffers report 0 credits (NEVER synthesize fake 4 credits).
++  auto fresh_fake = std::make_shared<FakeHciBackend>();
++  auto fresh_cb = std::make_shared<RecordingStockCallbacks>();
++  auto fresh_mux = HciBackendMux::Wrap(fresh_fake, /*register_as_active=*/false);
++  fresh_mux->initialize(fresh_cb);
++  int fresh_fd = -1;
++  ASSERT_TRUE(fresh_mux->OpenClientFd(&fresh_fd));
++  ASSERT_TRUE(SendWatchH4(fresh_fd, kH4Cmd, MakeCmd(0x2002)));
++  uint8_t type = 0;
++  std::vector<uint8_t> evt;
++  ASSERT_TRUE(RecvWatchH4(fresh_fd, &type, &evt));
++  EXPECT_EQ(Le16(evt, 3), 0x2002);
++  EXPECT_EQ(evt[8], 0);  // Must report 0, never fake 4!
++  ASSERT_TRUE(SendWatchH4(fresh_fd, kH4Cmd, MakeCmd(0x2060)));
++  ASSERT_TRUE(RecvWatchH4(fresh_fd, &type, &evt));
++  EXPECT_EQ(Le16(evt, 3), 0x2060);
++  EXPECT_EQ(evt[8], 0);
++  close(fresh_fd);
++  fresh_mux->Shutdown();
++
++  // Now test credit enforcement with BCM4389 5-credit Watch reservation on mux_.
++  OpenWatch();
++  ASSERT_TRUE(SendWatchH4(watch_fd_, kH4Cmd,
++                          MakeExtCreateConn(0x00, 0x01, 0x01, {1, 2, 3, 4, 5, 6}, 0x01)));
++  ASSERT_TRUE(RecvWatchH4(watch_fd_, &type, &evt));
++  fake_->InjectEvent(MakeLeEnhancedConnComplete(0x00, 0x0042, 0x00));
++  ASSERT_TRUE(RecvWatchH4(watch_fd_, &type, &evt));
++  ASSERT_EQ(Le16(evt, 4), 0x0042);
++
++  fake_->ClearRecorded();
++  // Send 5 valid ACL packets (fills all 5 Watch LE ACL credits).
++  for (uint8_t i = 0; i < 5; ++i) {
++    ASSERT_TRUE(SendWatchH4(watch_fd_, kH4Acl, MakeAcl(0x0042, {0xA0, i})));
++  }
++  ASSERT_TRUE(fake_->WaitForAclCount(5));
++
++  // Failed Disconnection_Complete (status != 0x00) must NOT erase handle or credits.
++  fake_->InjectEvent({0x05, 0x04, 0x1F, 0x42, 0x00, 0x00});
++  ASSERT_TRUE(RecvWatchH4(watch_fd_, &type, &evt));
++  EXPECT_EQ(evt[0], 0x05);
++  EXPECT_EQ(evt[2], 0x1F);
++
++  // Malformed Number_Of_Completed_Packets (count = 64 > 63) must be rejected safely.
++  std::vector<uint8_t> malformed_nocp(3 + 64 * 4, 0x00);
++  malformed_nocp[0] = 0x13;
++  malformed_nocp[1] = 0xFF;
++  malformed_nocp[2] = 64;
++  fake_->InjectEvent(malformed_nocp);
++
++  // Return 2 credits via Number_Of_Completed_Packets -> 2 more packets must succeed.
++  fake_->InjectEvent({0x13, 0x05, 0x01, 0x42, 0x00, 0x02, 0x00});
++  ASSERT_TRUE(RecvWatchH4(watch_fd_, &type, &evt));
++  EXPECT_EQ(evt[0], 0x13);
++
++  ASSERT_TRUE(SendWatchH4(watch_fd_, kH4Acl, MakeAcl(0x0042, {0xB0, 0x01})));
++  ASSERT_TRUE(SendWatchH4(watch_fd_, kH4Acl, MakeAcl(0x0042, {0xB0, 0x02})));
++  ASSERT_TRUE(fake_->WaitForAclCount(7));
++
++  // 6th in-flight packet exceeds 5-credit limit -> must drop & disconnect Watch cleanly!
++  ASSERT_TRUE(SendWatchH4(watch_fd_, kH4Acl, MakeAcl(0x0042, {0xFF})));
++  EXPECT_TRUE(WaitForSocketEof(watch_fd_));
++  ASSERT_TRUE(fake_->WaitForOpcode(0x0406));
++  EXPECT_EQ(fake_->SentAcls().size(), 7u);
++  close(watch_fd_);
++  watch_fd_ = -1;
++
++  // Test oversized ACL (> 251 bytes) and non-zero bc_flag rejection.
++  OpenWatch();
++  ASSERT_TRUE(SendWatchH4(watch_fd_, kH4Cmd,
++                          MakeExtCreateConn(0x00, 0x01, 0x01, {1, 2, 3, 4, 5, 7}, 0x01)));
++  ASSERT_TRUE(RecvWatchH4(watch_fd_, &type, &evt));
++  fake_->InjectEvent(MakeLeEnhancedConnComplete(0x00, 0x0043, 0x00));
++  ASSERT_TRUE(RecvWatchH4(watch_fd_, &type, &evt));
++  fake_->ClearRecorded();
++
++  std::vector<uint8_t> oversized(252, 0x55);
++  ASSERT_TRUE(SendWatchH4(watch_fd_, kH4Acl, MakeAcl(0x0043, oversized)));
++  EXPECT_TRUE(WaitForSocketEof(watch_fd_));
++  EXPECT_TRUE(fake_->SentAcls().empty());
++  close(watch_fd_);
++  watch_fd_ = -1;
++
++  OpenWatch();
++  ASSERT_TRUE(SendWatchH4(watch_fd_, kH4Cmd,
++                          MakeExtCreateConn(0x00, 0x01, 0x01, {1, 2, 3, 4, 5, 8}, 0x01)));
++  ASSERT_TRUE(RecvWatchH4(watch_fd_, &type, &evt));
++  fake_->InjectEvent(MakeLeEnhancedConnComplete(0x00, 0x0044, 0x00));
++  ASSERT_TRUE(RecvWatchH4(watch_fd_, &type, &evt));
++  fake_->ClearRecorded();
++
++  // flags_nibble = 0x06 sets bc_flag = 0b01 (bits 14..15 non-zero).
++  ASSERT_TRUE(SendWatchH4(watch_fd_, kH4Acl, MakeAcl(0x0044, {0x11, 0x22}, /*flags_nibble=*/0x06)));
++  EXPECT_TRUE(WaitForSocketEof(watch_fd_));
++  EXPECT_TRUE(fake_->SentAcls().empty());
++}
++
++TEST_F(HciBackendMuxTest, RejectsInvalidWatchExtCreateConnectionParams) {
++  OpenWatch();
++  fake_->ClearRecorded();
++
++  uint8_t type = 0;
++  std::vector<uint8_t> evt;
++
++  // 1. Filter_Policy = 0x01 (Filter Accept List) -> MUST reject with 0x12!
++  ASSERT_TRUE(SendWatchH4(watch_fd_, kH4Cmd,
++                          MakeExtCreateConn(0x01, 0x01, 0x01, {1, 2, 3, 4, 5, 6}, 0x01)));
++  ASSERT_TRUE(RecvWatchH4(watch_fd_, &type, &evt));
++  EXPECT_EQ(evt[0], 0x0F);
++  EXPECT_EQ(Le16(evt, 4), 0x2043);
++  EXPECT_EQ(evt[2], 0x12);
++
++  // 2. Own_Address_Type = 0x02 (Resolving List) -> MUST reject with 0x12!
++  ASSERT_TRUE(SendWatchH4(watch_fd_, kH4Cmd,
++                          MakeExtCreateConn(0x00, 0x02, 0x01, {1, 2, 3, 4, 5, 6}, 0x01)));
++  ASSERT_TRUE(RecvWatchH4(watch_fd_, &type, &evt));
++  EXPECT_EQ(evt[0], 0x0F);
++  EXPECT_EQ(Le16(evt, 4), 0x2043);
++  EXPECT_EQ(evt[2], 0x12);
++
++  // 3. Initiating_PHYs = 0x00 or reserved bit 0x08 -> MUST reject with 0x12!
++  ASSERT_TRUE(SendWatchH4(watch_fd_, kH4Cmd,
++                          MakeExtCreateConn(0x00, 0x01, 0x01, {1, 2, 3, 4, 5, 6}, 0x00)));
++  ASSERT_TRUE(RecvWatchH4(watch_fd_, &type, &evt));
++  EXPECT_EQ(evt[0], 0x0F);
++  EXPECT_EQ(evt[2], 0x12);
++
++  ASSERT_TRUE(SendWatchH4(watch_fd_, kH4Cmd,
++                          MakeCmd(0x2043, {0x00, 0x01, 0x01, 1, 2, 3, 4, 5, 6, 0x08})));
++  ASSERT_TRUE(RecvWatchH4(watch_fd_, &type, &evt));
++  EXPECT_EQ(evt[0], 0x0F);
++  EXPECT_EQ(evt[2], 0x12);
++
++  // 4. Truncated payload (missing 16-byte PHY param block) -> MUST reject with 0x12!
++  ASSERT_TRUE(SendWatchH4(watch_fd_, kH4Cmd,
++                          MakeCmd(0x2043, {0x00, 0x01, 0x01, 1, 2, 3, 4, 5, 6, 0x01})));
++  ASSERT_TRUE(RecvWatchH4(watch_fd_, &type, &evt));
++  EXPECT_EQ(evt[0], 0x0F);
++  EXPECT_EQ(evt[2], 0x12);
++
++  EXPECT_TRUE(fake_->SentCmds().empty());
++}
++
++TEST_F(HciBackendMuxTest, CleanupDisconnectFailureReleasesHandleAndDoesNotPoisonStock) {
++  OpenWatch();
++  ASSERT_TRUE(SendWatchH4(watch_fd_, kH4Cmd,
++                          MakeExtCreateConn(0x00, 0x01, 0x01, {1, 2, 3, 4, 5, 6}, 0x01)));
++  uint8_t type = 0;
++  std::vector<uint8_t> evt;
++  ASSERT_TRUE(RecvWatchH4(watch_fd_, &type, &evt));
++  fake_->InjectEvent(MakeLeEnhancedConnComplete(0x00, 0x0066, 0x00));
++  ASSERT_TRUE(RecvWatchH4(watch_fd_, &type, &evt));
++  ASSERT_EQ(Le16(evt, 4), 0x0066);
++
++  // Controller rejects Disconnect(0x0066) with CommandStatus=0x02 (Unknown Connection).
++  fake_->fail_disconnect_ = true;
++  fake_->ClearRecorded();
++  stock_cb_->Clear();
++
++  close(watch_fd_);
++  watch_fd_ = -1;
++
++  ASSERT_TRUE(fake_->WaitForOpcode(0x0406));
++  // Wait briefly for CommandStatus(0x0406, 0x02) handling to complete.
++  std::this_thread::sleep_for(std::chrono::milliseconds(30));
++
++  // Handle 0x0066 must be immediately freed so Stock reusing 0x0066 receives its ACL & events!
++  fake_->InjectAcl(MakeAcl(0x0066, {0xDE, 0xAD}));
++  ASSERT_TRUE(stock_cb_->WaitForAclCount(1));
++  EXPECT_EQ(Le16(stock_cb_->Acls()[0], 0) & 0x0FFF, 0x0066);
++
++  // Also test defense-in-depth: BR/EDR Connection_Complete (0x03) clears stale handle.
++  fake_->InjectEvent({0x03, 0x0B, 0x00, 0x66, 0x00, 1, 2, 3, 4, 5, 6, 0x01, 0x00});
++  ASSERT_TRUE(stock_cb_->WaitForEventCount(1));
++}
++
++TEST_F(HciBackendMuxTest, SanitizesWatchExtScanEnableProtectsStockScanAndHandlesScanTimeout) {
++  OpenWatch();
++  fake_->ClearRecorded();
++  stock_cb_->Clear();
++
++  // Stock configures scan parameters and enables scanning.
++  mux_->sendHciCommand(MakeCmd(0x2041, {0x01, 0x00, 0x01, 0x01, 0x40, 0x00, 0x20, 0x00}));
++  mux_->sendHciCommand(MakeCmd(0x2042, {0x01, 0x01, 0x00, 0x00, 0x00, 0x00}));
++  ASSERT_TRUE(stock_cb_->WaitForEventCount(2));
++
++  fake_->ClearRecorded();
++  uint8_t type = 0;
++  std::vector<uint8_t> evt;
++
++  // Watch invalid Scanning_Filter_Policy = 0x01 -> rejected with 0x12.
++  ASSERT_TRUE(SendWatchH4(watch_fd_, kH4Cmd,
++                          MakeCmd(0x2041, {0x01, 0x01, 0x01, 0x01, 0x60, 0x00, 0x60, 0x00})));
++  ASSERT_TRUE(RecvWatchH4(watch_fd_, &type, &evt));
++  EXPECT_EQ(Le16(evt, 3), 0x2041);
++  EXPECT_EQ(evt[5], 0x12);
++
++  // Watch valid 0x2041 while Stock is scanning -> synthesized OK, Stock's scan params untouched!
++  ASSERT_TRUE(SendWatchH4(watch_fd_, kH4Cmd,
++                          MakeCmd(0x2041, {0x01, 0x00, 0x01, 0x00, 0x80, 0x00, 0x10, 0x00})));
++  ASSERT_TRUE(RecvWatchH4(watch_fd_, &type, &evt));
++  EXPECT_EQ(Le16(evt, 3), 0x2041);
++  EXPECT_EQ(evt[5], 0x00);
++  EXPECT_TRUE(fake_->SentCmds().empty());
++
++  // Stop Stock scan so Watch's 0x2042 forwards to controller, and pass non-zero Filter_Duplicates /
++  // Duration / Period -> mux MUST force all three to 0!
++  mux_->sendHciCommand(MakeCmd(0x2042, {0x00, 0x00, 0x00, 0x00, 0x00, 0x00}));
++  fake_->ClearRecorded();
++
++  ASSERT_TRUE(SendWatchH4(watch_fd_, kH4Cmd,
++                          MakeCmd(0x2042, {0x01, 0x01, 0x32, 0x00, 0x10, 0x00})));
++  ASSERT_TRUE(RecvWatchH4(watch_fd_, &type, &evt));
++  EXPECT_EQ(Le16(evt, 3), 0x2042);
++  EXPECT_EQ(evt[5], 0x00);
++
++  ASSERT_TRUE(fake_->WaitForCmdCount(1));
++  auto cmds = fake_->SentCmds();
++  ASSERT_EQ(cmds[0].size(), 9u);
++  EXPECT_EQ(Le16(cmds[0], 0), 0x2042);
++  EXPECT_EQ(cmds[0][3], 0x01);  // Enable = 1
++  EXPECT_EQ(cmds[0][4], 0x00);  // Filter_Duplicates forced to 0
++  EXPECT_EQ(Le16(cmds[0], 5), 0x0000);  // Duration forced to 0
++  EXPECT_EQ(Le16(cmds[0], 7), 0x0000);  // Period forced to 0
++
++  // LE Scan Timeout (0x3E subevent 0x11) while Stock wants scan -> mux re-enables scan!
++  mux_->sendHciCommand(MakeCmd(0x2042, {0x01, 0x00, 0x00, 0x00, 0x00, 0x00}));
++  fake_->ClearRecorded();
++  fake_->InjectEvent({0x3E, 0x01, 0x11});
++  ASSERT_TRUE(fake_->WaitForOpcode(0x2042));
++  EXPECT_EQ(fake_->SentCmds()[0][3], 0x01);
++}
++
++TEST_F(HciBackendMuxTest, WatchTxQueuePreservesInFlightFrameAndDisconnectsOnControlSaturation) {
++  OpenWatch();
++  ASSERT_TRUE(SendWatchH4(watch_fd_, kH4Cmd,
++                          MakeCmd(0x2042, {0x01, 0x00, 0x00, 0x00, 0x00, 0x00})));
++  uint8_t type = 0;
++  std::vector<uint8_t> evt;
++  ASSERT_TRUE(RecvWatchH4(watch_fd_, &type, &evt));
++
++  // Flood > 600 advertising reports while Watch socket is paused, followed by a control event.
++  // Eviction must never corrupt an in-flight frame, and control event must arrive cleanly.
++  for (int i = 0; i < 650; ++i) {
++    fake_->InjectEvent(MakeExtAdvReport(static_cast<uint8_t>(i & 0xFF)));
++  }
++  // Hardware_Error (0x10) is a non-adv control event delivered to Watch.
++  fake_->InjectEvent({0x10, 0x01, 0x5A});
++
++  bool saw_hw_err = false;
++  for (int i = 0; i < 700; ++i) {
++    ASSERT_TRUE(RecvWatchH4(watch_fd_, &type, &evt));
++    EXPECT_EQ(type, kH4Evt);
++    if (evt[0] == 0x10) {
++      EXPECT_EQ(evt[2], 0x5A);
++      saw_hw_err = true;
++      break;
++    }
++    EXPECT_EQ(evt[0], 0x3E);
++    EXPECT_EQ(evt[2], 0x0D);
++  }
++  EXPECT_TRUE(saw_hw_err);
++
++  // Now establish a Watch handle and saturate watch_tx_queue_ with > 600 non-adv control events
++  // without reading from watch_fd_. Mux must disconnect Watch rather than silently dropping.
++  ASSERT_TRUE(SendWatchH4(watch_fd_, kH4Cmd,
++                          MakeExtCreateConn(0x00, 0x01, 0x01, {1, 2, 3, 4, 5, 9}, 0x01)));
++  ASSERT_TRUE(RecvWatchH4(watch_fd_, &type, &evt));
++  fake_->InjectEvent(MakeLeEnhancedConnComplete(0x00, 0x0091, 0x00));
++  ASSERT_TRUE(RecvWatchH4(watch_fd_, &type, &evt));
++  fake_->ClearRecorded();
++
++  // Shrink receive buffer so kernel socket fills rapidly and watch_tx_queue_ backs up.
++  int small_buf = 4096;
++  (void)setsockopt(watch_fd_, SOL_SOCKET, SO_RCVBUF, &small_buf, sizeof(small_buf));
++  std::vector<uint8_t> big_acl = MakeAcl(0x0091, std::vector<uint8_t>(240, 0x77));
++  for (int i = 0; i < 2000; ++i) {
++    fake_->InjectAcl(big_acl);
++  }
++  ASSERT_TRUE(fake_->WaitForOpcode(0x0406));
++}
++
++TEST_F(HciBackendMuxTest, CapsWatchCmdQueueAndPrioritizesStockCommands) {
++  OpenWatch();
++  fake_->auto_respond_ = false;
++  fake_->ClearRecorded();
++  stock_cb_->Clear();
++
++  // 1st Watch command goes in-flight; next 8 fill kMaxWatchQueuedCmds (8); 10th must be rejected!
++  for (int i = 0; i < 10; ++i) {
++    ASSERT_TRUE(SendWatchH4(watch_fd_, kH4Cmd, MakeCmd(0x2003)));
++  }
++  uint8_t type = 0;
++  std::vector<uint8_t> evt;
++  ASSERT_TRUE(RecvWatchH4(watch_fd_, &type, &evt));
++  EXPECT_EQ(evt[0], 0x0F);
++  EXPECT_EQ(Le16(evt, 4), 0x2003);
++  EXPECT_EQ(evt[2], 0x0C);  // Command Disallowed!
++
++  ASSERT_TRUE(fake_->WaitForCmdCount(1));
++  // Queue a Stock command (0x1405) behind the 8 queued Watch commands.
++  mux_->sendHciCommand(MakeCmd(0x1405, {0x10, 0x00}));
++
++  // Complete the in-flight Watch command -> Stock command MUST jump ahead of queued Watch cmds!
++  fake_->InjectEvent(MakeCmdComplete(0x2003, 0x00, {0xFF, 0, 0, 0, 0, 0, 0, 0}));
++  ASSERT_TRUE(fake_->WaitForCmdCount(2));
++  EXPECT_EQ(Le16(fake_->SentCmds()[1], 0), 0x1405);
++}
++
++TEST_F(HciBackendMuxTest, RestoresDirtyStockRandomAddrAndDisconnectsRacedCancelledStockConn) {
++  OpenWatch();
++
++  mux_->sendHciCommand(MakeCmd(0x2005, {0x01, 0x02, 0x03, 0x04, 0x05, 0xC0}));
++  mux_->sendHciCommand(MakeExtCreateConn(0x01, 0x01, 0x00, {0, 0, 0, 0, 0, 0}, 0x01));
++
++  // Delay the cancel event so we can exercise races during awaiting_internal_stock_cancel_evt_.
++  fake_->auto_cancel_conn_event_ = false;
++  fake_->ClearRecorded();
++  stock_cb_->Clear();
++
++  ASSERT_TRUE(SendWatchH4(watch_fd_, kH4Cmd,
++                          MakeExtCreateConn(0x00, 0x01, 0x01, {1, 2, 3, 4, 5, 6}, 0x01)));
++  ASSERT_TRUE(fake_->WaitForOpcode(0x200E));
++
++  // While awaiting_internal_stock_cancel_evt_ is true:
++  // 1) Stock rotates its random address (must be marked dirty and restored later!).
++  mux_->sendHciCommand(MakeCmd(0x2005, {0x99, 0x88, 0x77, 0x66, 0x55, 0xC9}));
++  // 2) Stock cancels its own connect!
++  mux_->sendHciCommand(MakeCmd(0x200E));
++  ASSERT_EQ(stock_cb_->Events().size(), 3u);  // CC(0x2005), CC(0x200E), synthetic cancel
++  stock_cb_->Clear();
++
++  // Controller races: Stock's connect actually succeeded (handle 0x0088) right before 0x200E!
++  fake_->InjectEvent(MakeLeEnhancedConnComplete(0x00, 0x0088, 0x00));
++
++  // Stock MUST NOT receive handle 0x0088; mux must disconnect 0x0088 internally!
++  ASSERT_TRUE(fake_->WaitForOpcode(0x0406));
++  EXPECT_TRUE(stock_cb_->Events().empty());
++
++  // Watch connect runs and completes; mux must restore Stock's dirty random addr (0xC9)!
++  uint8_t type = 0;
++  std::vector<uint8_t> evt;
++  ASSERT_TRUE(RecvWatchH4(watch_fd_, &type, &evt));  // CS(0x2043)
++  fake_->ClearRecorded();
++  fake_->InjectEvent(MakeLeEnhancedConnComplete(0x00, 0x0089, 0x00));
++  ASSERT_TRUE(RecvWatchH4(watch_fd_, &type, &evt));  // LE Enhanced Conn Complete(0x0089)
++  ASSERT_TRUE(fake_->WaitForOpcode(0x2005));
++  auto cmds = fake_->SentCmds();
++  bool saw_dirty_addr_restore = false;
++  for (const auto& c : cmds) {
++    if (Le16(c, 0) == 0x2005 && c.size() >= 9 && c[8] == 0xC9) {
++      saw_dirty_addr_restore = true;
++    }
++  }
++  EXPECT_TRUE(saw_dirty_addr_restore);
++}
++
++}  // namespace
++}  // namespace bluetooth::hal
+diff --git a/system/gd/hal/hci_hal_impl_android.cc b/system/gd/hal/hci_hal_impl_android.cc
+index 998fbbc385..e2c4df0821 100644
+--- a/system/gd/hal/hci_hal_impl_android.cc
++++ b/system/gd/hal/hci_hal_impl_android.cc
+@@ -27,6 +27,7 @@
+ 
+ #include "common/stop_watch.h"
+ #include "hal/hci_backend.h"
++#include "hal/hci_backend_mux.h"
+ #include "hal/hci_hal.h"
+ #include "hal/link_clocker.h"
+ #include "hal/snoop_logger.h"
+@@ -219,6 +220,12 @@ HciHalImpl::HciHalImpl(os::Handler* handler, LinkClocker& link_clocker, SnoopLog
+ 
+   log::assert_that(backend_ != nullptr, "No backend available");
+ 
++  if (os::GetSystemPropertyBool("ro.bluetooth.hci_mux", false)) {
++    log::info("HCI backend multiplexer active");
++    hci_mux_ = HciBackendMux::Wrap(std::move(backend_), /*register_as_active=*/true);
++    backend_ = hci_mux_;
++  }
++
+   callbacks_ = std::make_shared<HciCallbacksImpl>(btsnoop_logger_, link_clocker_);
+ 
+   backend_->initialize(callbacks_);
+@@ -227,6 +234,10 @@ HciHalImpl::HciHalImpl(os::Handler* handler, LinkClocker& link_clocker, SnoopLog
+ }
+ 
+ HciHalImpl::~HciHalImpl() {
++  if (hci_mux_) {
++    hci_mux_->Shutdown();
++    hci_mux_.reset();
++  }
+   backend_.reset();
+   callbacks_.reset();
+   btsnoop_logger_ = nullptr;
+diff --git a/system/gd/hal/hci_hal_impl_android.h b/system/gd/hal/hci_hal_impl_android.h
+index a48c59dc71..6f88b7f824 100644
+--- a/system/gd/hal/hci_hal_impl_android.h
++++ b/system/gd/hal/hci_hal_impl_android.h
+@@ -22,6 +22,7 @@
+ #include "hal/snoop_logger.h"
+ 
+ namespace bluetooth::hal {
++class HciBackendMux;
+ class HciCallbacksImpl;
+ 
+ class HciHalImpl : public HciHal {
+@@ -40,6 +41,7 @@ public:
+ 
+ private:
+   std::shared_ptr<HciCallbacksImpl> callbacks_;
++  std::shared_ptr<HciBackendMux> hci_mux_;
+   std::shared_ptr<HciBackend> backend_;
+   LinkClocker& link_clocker_;
+   SnoopLogger* btsnoop_logger_ = nullptr;
+diff --git a/system/stack/sdp/sdp_server.cc b/system/stack/sdp/sdp_server.cc
+index a0ffa83516..4f9f1faa52 100644
+--- a/system/stack/sdp/sdp_server.cc
++++ b/system/stack/sdp/sdp_server.cc
+@@ -159,6 +159,33 @@ static void hfp_fallback(bool& is_hfp_fallback, const tSDP_ATTRIBUTE* p_attr) {
+  * Returns          void
+  *
+  ******************************************************************************/
++static bool is_bt_ext_priority_sdp_record(const tSDP_RECORD* p_rec) {
++  static constexpr uint8_t kCarPlayUuids[3][16] = {
++          // Phone-side iAP2 CAFE UUID (00000000-deca-fade-deca-deafdecacafe)
++          {0x00, 0x00, 0x00, 0x00, 0xde, 0xca, 0xfa, 0xde,
++           0xde, 0xca, 0xde, 0xaf, 0xde, 0xca, 0xca, 0xfe},
++          // Wireless iAP v2 marker (02030302-1d19-415f-86f2-22a2106a0a77)
++          {0x02, 0x03, 0x03, 0x02, 0x1d, 0x19, 0x41, 0x5f,
++           0x86, 0xf2, 0x22, 0xa2, 0x10, 0x6a, 0x0a, 0x77},
++          // CarPlay phone EIR marker (2d8d2466-e14d-451c-88bc-7301abea291a)
++          {0x2d, 0x8d, 0x24, 0x66, 0xe1, 0x4d, 0x45, 0x1c,
++           0x88, 0xbc, 0x73, 0x01, 0xab, 0xea, 0x29, 0x1a},
++  };
++  const tSDP_ATTRIBUTE* p_attr = sdp_db_find_attr_in_rec(
++          p_rec, ATTR_ID_SERVICE_CLASS_ID_LIST, ATTR_ID_SERVICE_CLASS_ID_LIST);
++  if (!p_attr || !p_attr->value_ptr || p_attr->len < 16) {
++    return false;
++  }
++  for (const auto& uuid : kCarPlayUuids) {
++    for (uint32_t off = 0; off <= p_attr->len - 16; ++off) {
++      if (memcmp(p_attr->value_ptr + off, uuid, 16) == 0) {
++        return true;
++      }
++    }
++  }
++  return false;
++}
++
+ static void process_service_search(tCONN_CB* p_ccb, uint16_t trans_num, uint16_t param_len,
+                                    uint8_t* p_req, uint8_t* p_req_end) {
+   uint16_t max_replies, cur_handles, rem_handles, cont_offset;
+@@ -190,13 +217,32 @@ static void process_service_search(tCONN_CB* p_ccb, uint16_t trans_num, uint16_t
+   }
+ 
+   /* Get a list of handles that match the UUIDs given to us */
+-  for (num_rsp_handles = 0; num_rsp_handles < max_replies;) {
+-    p_rec = sdp_db_service_search(p_rec, &uid_seq);
++  if (osi_property_get_bool("ro.bluetooth.carplay_ext", false)) {
++    uint32_t normal_handles[SDP_MAX_RECORDS] = {0};
++    uint16_t num_normal_handles = 0;
++    num_rsp_handles = 0;
++    for (p_rec = sdp_db_service_search(NULL, &uid_seq); p_rec;
++         p_rec = sdp_db_service_search(p_rec, &uid_seq)) {
++      if (is_bt_ext_priority_sdp_record(p_rec)) {
++        if (num_rsp_handles < max_replies) {
++          rsp_handles[num_rsp_handles++] = p_rec->record_handle;
++        }
++      } else if (num_normal_handles < SDP_MAX_RECORDS) {
++        normal_handles[num_normal_handles++] = p_rec->record_handle;
++      }
++    }
++    for (xx = 0; xx < num_normal_handles && num_rsp_handles < max_replies; ++xx) {
++      rsp_handles[num_rsp_handles++] = normal_handles[xx];
++    }
++  } else {
++    for (num_rsp_handles = 0; num_rsp_handles < max_replies;) {
++      p_rec = sdp_db_service_search(p_rec, &uid_seq);
+ 
+-    if (p_rec) {
+-      rsp_handles[num_rsp_handles++] = p_rec->record_handle;
+-    } else {
+-      break;
++      if (p_rec) {
++        rsp_handles[num_rsp_handles++] = p_rec->record_handle;
++      } else {
++        break;
++      }
+     }
+   }
+ 

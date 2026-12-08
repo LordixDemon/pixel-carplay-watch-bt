@@ -1,0 +1,4 @@
+ro.bluetooth.carplay_ext                  u:object_r:bluetooth_ext_prop:s0 exact bool
+ro.bluetooth.hci_mux                      u:object_r:bluetooth_ext_prop:s0 exact bool
+persist.bluetooth.hci_mux_pkgs            u:object_r:bluetooth_ext_prop:s0 exact string
+persist.bluetooth.carplay_disc            u:object_r:bluetooth_ext_prop:s0 exact string

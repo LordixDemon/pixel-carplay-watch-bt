@@ -1,0 +1,8 @@
+# Bluetooth Class of Device configuration for Pixel 6a (bluejay)
+# CoD 0x7A020C (122,2,12): adds Audio service class bit (0x200000) to stock 90,2,12.
+
+on post-fs-data
+    setprop bluetooth.device.class_of_device 122,2,12
+
+on boot
+    setprop bluetooth.device.class_of_device 122,2,12

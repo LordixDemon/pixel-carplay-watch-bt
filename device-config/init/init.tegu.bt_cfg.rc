@@ -1,0 +1,9 @@
+# Bluetooth Class of Device configuration for Pixel 9a (tegu)
+# CoD 0x7A420C (122,66,12): adds Audio service class bit (0x200000) to stock 90,66,12,
+# preserving the LE Audio service bit (0x004000).
+
+on post-fs-data
+    setprop bluetooth.device.class_of_device 122,66,12
+
+on boot
+    setprop bluetooth.device.class_of_device 122,66,12
