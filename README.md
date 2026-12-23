@@ -1,6 +1,6 @@
 # Pixel Native Wireless CarPlay (iAP2) & Apple Watch Bluetooth Coexistence
 
-Native, **rootless** AOSP / GrapheneOS 17 QPR2 patchset and device configuration enabling **Wireless CarPlay (iAP2)** and **Apple Watch BLE bridge** coexistence simultaneously over a **single built-in Bluetooth controller** on Google Pixel (**Pixel 6a `bluejay`** and **Pixel 9a `tegu`**) — without Magisk, without root, and without disabling any standard Android Bluetooth profiles.
+Native, **rootless** AOSP / GrapheneOS 17 QPR2 patchset and device configuration enabling **Wireless CarPlay (iAP2)** and **Apple Watch BLE bridge** coexistence simultaneously over a **single built-in Bluetooth controller** on Google Pixel (**Pixel 6a `bluejay`**, **Pixel 9 `tokay`** and **Pixel 9a `tegu`**) — without Magisk, without root, and without disabling any standard Android Bluetooth profiles.
 
 All stock Android Bluetooth profiles (A2DP Source, AVRCP Target, HFP AG / SWB, PBAP, MAP, OPP, PAN, SAP, GATT, HID, ASHA, and LE Audio / BAP / CSIP) remain 100% enabled.
 
@@ -75,6 +75,7 @@ flowchart TB
 | **Shared HCI Close UUID** | `d5a10001-5741-5443-4848-434900000002` | Internal-only teardown trigger used by `AdapterService.cleanup()` (blocked from external callers) |
 | **Pixel 6a (`bluejay`) CoD** | `122,2,12` (`0x7A020C`) | Adds Audio service class bit (`0x200000`) to stock `90,2,12` |
 | **Pixel 9a (`tegu`) CoD** | `122,66,12` (`0x7A420C`) | Adds Audio service class bit (`0x200000`) to stock `90,66,12`, preserving the LE Audio bit (`0x004000`) |
+| **Pixel 9 (`tokay`) CoD** | `122,66,12` (`0x7A420C`) | Adds Audio service class bit (`0x200000`) to stock `90,66,12`, preserving the LE Audio bit (`0x004000`) |
 
 ---
 
@@ -166,7 +167,8 @@ pixel-carplay-watch-bt/
 │   ├── sepolicy_board.mk                                        # BoardConfig SELinux fragment
 │   ├── init/
 │   │   ├── init.bluejay.bt_cfg.rc
-│   │   └── init.tegu.bt_cfg.rc
+│   │   ├── init.tegu.bt_cfg.rc
+│   │   └── init.tokay.bt_cfg.rc
 │   └── sepolicy/
 │       └── private/
 │           ├── bluetooth_ext.te
@@ -196,21 +198,21 @@ pixel-carplay-watch-bt/
 3. **Wire the product & BoardConfig SELinux fragments into your Pixel device tree:**
 
    - **Standard AOSP / LineageOS:**
-     - In `device/google/bluejay/aosp_bluejay.mk` (or `device/google/tegu/aosp_tegu.mk`):
+     - In `device/google/bluejay/aosp_bluejay.mk`, `device/google/tegu/aosp_tegu.mk`, or `device/google/caimito/aosp_tokay.mk`:
        ```makefile
        $(call inherit-product-if-exists, vendor/pixel_bt_ext/pixel_bt_ext.mk)
        ```
-     - In `device/google/bluejay/BoardConfig.mk` (or `device/google/tegu/BoardConfig.mk`):
+     - In `device/google/bluejay/BoardConfig.mk`, `device/google/tegu/BoardConfig.mk`, or `device/google/caimito/tokay/BoardConfig.mk`:
        ```makefile
        -include vendor/pixel_bt_ext/sepolicy_board.mk
        ```
 
    - **GrapheneOS (adevtool device trees):**
-     - In `vendor/google_devices/bluejay/bluejay.mk` (or `vendor/google_devices/tegu/tegu.mk`):
+     - In `vendor/google_devices/bluejay/bluejay.mk`, `vendor/google_devices/tegu/tegu.mk`, or `vendor/google_devices/tokay/tokay.mk`:
        ```makefile
        $(call inherit-product-if-exists, vendor/pixel_bt_ext/pixel_bt_ext.mk)
        ```
-     - In `vendor/google_devices/bluejay/BoardConfig.mk` (or `vendor/google_devices/tegu/BoardConfig.mk`):
+     - In `vendor/google_devices/bluejay/BoardConfig.mk`, `vendor/google_devices/tegu/BoardConfig.mk`, or `vendor/google_devices/tokay/BoardConfig.mk`:
        ```makefile
        -include vendor/pixel_bt_ext/sepolicy_board.mk
        ```
@@ -221,6 +223,9 @@ pixel-carplay-watch-bt/
    ```bash
    cd /path/to/aosp
    source build/envsetup.sh
+   # Example AOSP targets: aosp_bluejay-... (6a), aosp_tegu-... (9a)
+   #                       or aosp_tokay-trunk_staging-userdebug (Pixel 9 tokay)
+   # GrapheneOS uses targets such as tokay-cur-userdebug
    lunch aosp_bluejay-trunk_staging-userdebug
 
    # 13 HciBackendMux unit tests (ASan-enabled on Linux host)
@@ -257,10 +262,10 @@ pixel-carplay-watch-bt/
 
 ## Краткое описание (RU)
 
-Этот репозиторий содержит полный, автономный набор патчей и конфигураций для **AOSP / LineageOS / GrapheneOS 17 QPR2** на **Google Pixel 6a (`bluejay`)** и **Pixel 9a (`tegu`)**, обеспечивающий нативную одновременную работу **Wireless CarPlay (iAP2)** и **Apple Watch (BLE bridge)** через один встроенный Bluetooth-контроллер **без root/Magisk** и **без отключения штатных профилей Bluetooth** (A2DP, HFP SWB, AVRCP, PBAP, MAP, LE Audio и т.д. продолжают работать в полном объёме).
+Этот репозиторий содержит полный, автономный набор патчей и конфигураций для **AOSP / LineageOS / GrapheneOS 17 QPR2** на **Google Pixel 6a (`bluejay`)**, **Pixel 9 (`tokay`)** и **Pixel 9a (`tegu`)**, обеспечивающий нативную одновременную работу **Wireless CarPlay (iAP2)** и **Apple Watch (BLE bridge)** через один встроенный Bluetooth-контроллер **без root/Magisk** и **без отключения штатных профилей Bluetooth** (A2DP, HFP SWB, AVRCP, PBAP, MAP, LE Audio и т.д. продолжают работать в полном объёме).
 
 Что входит в решение:
-- **Wireless CarPlay (iAP2):** резервирование фиксированного RFCOMM SCN `19` для UUID `00000000-deca-fade-deca-deafdecacafe`, перенос PBAP на SCN `18`, исключение SCN `18`/`19` из динамического аллокатора, приоритезация записей CarPlay/iAP2 в SDP Public Browse Group (`0x1002`), совместимый конструктор `BluetoothSocket` (Android 14/15) + `hiddenapi`, правильный Class of Device (`122,2,12` для `bluejay`, `122,66,12` для `tegu`), а также безопасный доступ `io.catplay.android` к `Settings.Secure["bluetooth_address"]` (при наличии `BLUETOOTH_CONNECT`).
+- **Wireless CarPlay (iAP2):** резервирование фиксированного RFCOMM SCN `19` для UUID `00000000-deca-fade-deca-deafdecacafe`, перенос PBAP на SCN `18`, исключение SCN `18`/`19` из динамического аллокатора, приоритезация записей CarPlay/iAP2 в SDP Public Browse Group (`0x1002`), совместимый конструктор `BluetoothSocket` (Android 14/15) + `hiddenapi`, правильный Class of Device (`122,2,12` для `bluejay`, `122,66,12` для `tokay` и `tegu`), а также безопасный доступ `io.catplay.android` к `Settings.Secure["bluetooth_address"]` (при наличии `BLUETOOTH_CONNECT`).
 - **Apple Watch HCI Multiplexer (`HciBackendMux`):** мультиплексор на уровне `HciBackend` в `packages/modules/Bluetooth/system/gd/hal/`, разделяющий буферы LE ACL и кредиты (например, 10 штатному стеку / 5 Watch на BCM4389), сериализующий HCI-команды, изолирующий connection handles и random address, восстанавливающий состояние при краше клиента и покрытый 13 host-тестами под ASan.
 - **Безопасность:** все функции отключены по умолчанию и управляются read-only свойствами `ro.bluetooth.carplay_ext` и `ro.bluetooth.hci_mux` (SELinux-тип `bluetooth_ext_prop`, минимальные привилегии `get_prop` только для `system_server` и `bluetooth`), с проверками `BLUETOOTH_CONNECT`, `BLUETOOTH_SCAN`, UID-владения пакетом и явного белого списка пакетов. Настройки `persist.bluetooth.carplay_disc` и `persist.bluetooth.hci_mux_pkgs` задаются на этапе сборки через `PRODUCT_SYSTEM_EXT_PROPERTIES` (или через `adb root && adb shell setprop` на `userdebug`/`eng`).
 

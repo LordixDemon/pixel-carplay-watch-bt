@@ -14,7 +14,7 @@
 // limitations under the License.
 //
 // Native Wireless CarPlay (iAP2) + Apple Watch HCI Mux configuration
-// for Google Pixel 6a (bluejay) and Pixel 9a (tegu).
+// for Google Pixel 6a (bluejay), Pixel 9 (tokay) and Pixel 9a (tegu).
 //
 
 prebuilt_etc {
@@ -29,6 +29,14 @@ prebuilt_etc {
     name: "init.tegu.bt_cfg.rc",
     src: "init/init.tegu.bt_cfg.rc",
     filename: "init.tegu.bt_cfg.rc",
+    sub_dir: "init",
+    vendor: true,
+}
+
+prebuilt_etc {
+    name: "init.tokay.bt_cfg.rc",
+    src: "init/init.tokay.bt_cfg.rc",
+    filename: "init.tokay.bt_cfg.rc",
     sub_dir: "init",
     vendor: true,
 }

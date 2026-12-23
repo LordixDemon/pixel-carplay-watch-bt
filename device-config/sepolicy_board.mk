@@ -2,8 +2,10 @@
 # BoardConfig SELinux fragment for Native Wireless CarPlay (iAP2) + Apple Watch HCI Mux
 #
 # Include from your device BoardConfig.mk:
-#   - AOSP / LineageOS: device/google/{bluejay,tegu}/BoardConfig.mk
-#   - GrapheneOS:       vendor/google_devices/{bluejay,tegu}/BoardConfig.mk
+#   - AOSP / LineageOS: device/google/bluejay/BoardConfig.mk,
+#                         device/google/tegu/BoardConfig.mk,
+#                         device/google/caimito/tokay/BoardConfig.mk
+#   - GrapheneOS:       vendor/google_devices/{bluejay,tegu,tokay}/BoardConfig.mk
 #
 # Usage:
 #   -include vendor/pixel_bt_ext/sepolicy_board.mk

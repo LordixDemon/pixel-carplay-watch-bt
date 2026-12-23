@@ -116,14 +116,16 @@ Done! Patches applied and device config installed to:
 
 Next steps:
   1. Include the product fragment in your Pixel device product makefile:
-       - AOSP / LineageOS: device/google/{bluejay,tegu}/aosp_{bluejay,tegu}.mk
-       - GrapheneOS:       vendor/google_devices/{bluejay,tegu}/{bluejay,tegu}.mk
+       - AOSP / LineageOS: device/google/{bluejay,tegu}/aosp_{bluejay,tegu}.mk,
+                           and device/google/caimito/aosp_tokay.mk for Pixel 9 (tokay)
+       - GrapheneOS:       vendor/google_devices/{bluejay,tegu,tokay}/{bluejay,tegu,tokay}.mk
 
        \$(call inherit-product-if-exists, vendor/pixel_bt_ext/pixel_bt_ext.mk)
 
   2. Include the SELinux board fragment in your Pixel BoardConfig.mk:
-       - AOSP / LineageOS: device/google/{bluejay,tegu}/BoardConfig.mk
-       - GrapheneOS:       vendor/google_devices/{bluejay,tegu}/BoardConfig.mk
+       - AOSP / LineageOS: device/google/{bluejay,tegu}/BoardConfig.mk,
+                           and device/google/caimito/tokay/BoardConfig.mk for Pixel 9 (tokay)
+       - GrapheneOS:       vendor/google_devices/{bluejay,tegu,tokay}/BoardConfig.mk
 
        -include vendor/pixel_bt_ext/sepolicy_board.mk
 
