@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 #
-# Safe patch & device-config installer for pixel-carplay-watch-bt (AOSP / GrapheneOS 17 QPR2).
+# Safe patch & device-config installer for pixel-carplay-watch-bt (GrapheneOS 17 QPR2 / AOSP).
 #
 # Usage:
 #   ./apply.sh [--check] <AOSP_ROOT>
@@ -14,6 +14,7 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 BT_PATCH="$SCRIPT_DIR/patches/0001-packages-modules-Bluetooth-carplay-watch-hci-mux.patch"
 FB_PATCH="$SCRIPT_DIR/patches/0002-frameworks-base-catplay-bluetooth-address.patch"
+ADEV_PATCH="$SCRIPT_DIR/patches/0003-adevtool-tokay-carplay-hooks.patch"
 DEV_CFG_SRC="$SCRIPT_DIR/device-config"
 
 CHECK_ONLY=0
@@ -64,6 +65,7 @@ fi
 AOSP_ROOT="$(cd "$AOSP_ROOT" && pwd)"
 BT_DIR="$AOSP_ROOT/packages/modules/Bluetooth"
 FB_DIR="$AOSP_ROOT/frameworks/base"
+ADEV_DIR="$AOSP_ROOT/vendor/adevtool"
 VENDOR_DST="$AOSP_ROOT/vendor/pixel_bt_ext"
 
 for req in "$BT_DIR" "$FB_DIR"; do
@@ -77,7 +79,12 @@ for req in "$BT_DIR" "$FB_DIR"; do
   fi
 done
 
-for p in "$BT_PATCH" "$FB_PATCH"; do
+HAVE_ADEV=0
+if [[ -d "$ADEV_DIR" ]] && git -C "$ADEV_DIR" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+  HAVE_ADEV=1
+fi
+
+for p in "$BT_PATCH" "$FB_PATCH" "$ADEV_PATCH"; do
   if [[ ! -f "$p" ]]; then
     echo "ERROR: Patch file not found: $p" >&2
     exit 1
@@ -89,22 +96,33 @@ if [[ ! -d "$DEV_CFG_SRC" ]]; then
   exit 1
 fi
 
-echo "[1/3] Checking patch against packages/modules/Bluetooth ..."
+echo "[1/4] Checking patch against packages/modules/Bluetooth ..."
 git -C "$BT_DIR" apply --check "$BT_PATCH"
 echo "      OK: 0001-packages-modules-Bluetooth-carplay-watch-hci-mux.patch"
 
-echo "[2/3] Checking patch against frameworks/base ..."
+echo "[2/4] Checking patch against frameworks/base ..."
 git -C "$FB_DIR" apply --check "$FB_PATCH"
 echo "      OK: 0002-frameworks-base-catplay-bluetooth-address.patch"
 
+if [[ "$HAVE_ADEV" -eq 1 ]]; then
+  echo "[3/4] Checking patch against vendor/adevtool ..."
+  git -C "$ADEV_DIR" apply --check "$ADEV_PATCH"
+  echo "      OK: 0003-adevtool-tokay-carplay-hooks.patch"
+else
+  echo "[3/4] vendor/adevtool not found; skipping GrapheneOS adevtool integration patch."
+fi
+
 if [[ "$CHECK_ONLY" -eq 1 ]]; then
-  echo "[3/3] Dry-run complete. No files were modified."
+  echo "[4/4] Dry-run complete. No files were modified."
   exit 0
 fi
 
-echo "[3/3] Applying patches and installing vendor/pixel_bt_ext ..."
+echo "[4/4] Applying patches and installing vendor/pixel_bt_ext ..."
 git -C "$BT_DIR" apply "$BT_PATCH"
 git -C "$FB_DIR" apply "$FB_PATCH"
+if [[ "$HAVE_ADEV" -eq 1 ]]; then
+  git -C "$ADEV_DIR" apply "$ADEV_PATCH"
+fi
 
 rm -rf "$VENDOR_DST" && mkdir -p "$VENDOR_DST"
 cp -R "$DEV_CFG_SRC/." "$VENDOR_DST/"
@@ -115,25 +133,24 @@ Done! Patches applied and device config installed to:
   $VENDOR_DST
 
 Next steps:
-  1. Include the product fragment in your Pixel device product makefile:
-       - AOSP / LineageOS: device/google/{bluejay,tegu}/aosp_{bluejay,tegu}.mk,
-                           and device/google/caimito/aosp_tokay.mk for Pixel 9 (tokay)
-       - GrapheneOS:       vendor/google_devices/{bluejay,tegu,tokay}/{bluejay,tegu,tokay}.mk
+  1. Wire the product and SELinux fragments into your Pixel device tree:
+       - GrapheneOS: with patch 0003 applied, regenerate tokay with:
+           source build/envsetup.sh && adevtool generate-all -d tokay
+       - AOSP / LineageOS: add the include lines manually:
+           \$(call inherit-product-if-exists, vendor/pixel_bt_ext/pixel_bt_ext.mk)
+         in device/google/bluejay/aosp_bluejay.mk, device/google/tegu/aosp_tegu.mk,
+         or device/google/caimito/aosp_tokay.mk, and:
+           -include vendor/pixel_bt_ext/sepolicy_board.mk
+         in the matching BoardConfig.mk (device/google/caimito/tokay/BoardConfig.mk
+         for Pixel 9 tokay).
 
-       \$(call inherit-product-if-exists, vendor/pixel_bt_ext/pixel_bt_ext.mk)
+  2. Optionally run the host unit tests:
 
-  2. Include the SELinux board fragment in your Pixel BoardConfig.mk:
-       - AOSP / LineageOS: device/google/{bluejay,tegu}/BoardConfig.mk,
-                           and device/google/caimito/tokay/BoardConfig.mk for Pixel 9 (tokay)
-       - GrapheneOS:       vendor/google_devices/{bluejay,tegu,tokay}/BoardConfig.mk
-
-       -include vendor/pixel_bt_ext/sepolicy_board.mk
-
-  3. Optionally run the host ASan unit tests for HciBackendMux:
-
-       m bluetooth_test_gd_unit
+       m bluetooth_test_gd_unit bt_host_test_bta_scn
        out/host/linux-x86/nativetest64/bluetooth_test_gd_unit/bluetooth_test_gd_unit64 \\
          --gtest_filter="*HciBackendMux*"
+       out/host/linux-x86/nativetest64/bt_host_test_bta_scn/bt_host_test_bta_scn64 \\
+         --gtest_filter="BtaRfcommScnTest*"
 
-  4. Build and flash as usual.
+  3. Build and flash as usual.
 INST_EOF

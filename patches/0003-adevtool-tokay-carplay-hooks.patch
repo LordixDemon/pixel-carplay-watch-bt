@@ -1,0 +1,20 @@
+diff --git a/config/mk/google_devices/device/tokay/BoardConfig-base.mk b/config/mk/google_devices/device/tokay/BoardConfig-base.mk
+index 0f146cb5..35ea94ad 100644
+--- a/config/mk/google_devices/device/tokay/BoardConfig-base.mk
++++ b/config/mk/google_devices/device/tokay/BoardConfig-base.mk
+@@ -1 +1,4 @@
+ include vendor/adevtool/config/mk/google_devices/platform/zumapro/BoardConfig-common.mk
++
++# Native Wireless CarPlay (iAP2) + Apple Watch HCI Mux coexistence
++-include vendor/pixel_bt_ext/sepolicy_board.mk
+diff --git a/config/mk/google_devices/device/tokay/device.mk b/config/mk/google_devices/device/tokay/device.mk
+index e69c96c2..27d95865 100644
+--- a/config/mk/google_devices/device/tokay/device.mk
++++ b/config/mk/google_devices/device/tokay/device.mk
+@@ -4,3 +4,6 @@ TARGET_KERNEL_DIR ?= $(RELEASE_KERNEL_TOKAY_DIR)
+ TARGET_BOARD_KERNEL_HEADERS ?= $(RELEASE_KERNEL_TOKAY_DIR)/kernel-headers
+ 
+ include vendor/adevtool/config/mk/google_devices/platform/zumapro/device.mk
++
++# Native Wireless CarPlay (iAP2) + Apple Watch HCI Mux coexistence
++$(call inherit-product-if-exists, vendor/pixel_bt_ext/pixel_bt_ext.mk)

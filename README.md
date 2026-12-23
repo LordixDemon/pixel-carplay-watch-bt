@@ -160,7 +160,8 @@ pixel-carplay-watch-bt/
 ├── apply.sh                                                     # Atomic pre-check & installer for AOSP
 ├── patches/
 │   ├── 0001-packages-modules-Bluetooth-carplay-watch-hci-mux.patch
-│   └── 0002-frameworks-base-catplay-bluetooth-address.patch
+│   ├── 0002-frameworks-base-catplay-bluetooth-address.patch
+│   └── 0003-adevtool-tokay-carplay-hooks.patch
 ├── device-config/                                               # Ready to copy to vendor/pixel_bt_ext
 │   ├── Android.bp
 │   ├── pixel_bt_ext.mk                                          # Product fragment (CoD rc + ro.bluetooth.* props)
@@ -185,6 +186,8 @@ pixel-carplay-watch-bt/
 
 ## How to Apply & Build (AOSP / LineageOS / GrapheneOS 17 QPR2)
 
+> Patches 0001/0002/0003 are rebased and verified against a GrapheneOS 17-qpr2 tree synced on 2026-12-23 (`packages/modules/Bluetooth` `5d63092a4ef9d163932a751f055192b1bf355272`, `frameworks/base` `5a1bdb5e32388eed2d694b2fa613089beef06213`). AOSP/LineageOS trees may need a small context rebase if their Bluetooth/framework code differs.
+
 1. **Dry-run check against your AOSP tree:**
    ```bash
    ./apply.sh --check /path/to/aosp
@@ -197,6 +200,14 @@ pixel-carplay-watch-bt/
 
 3. **Wire the product & BoardConfig SELinux fragments into your Pixel device tree:**
 
+   - **GrapheneOS (adevtool device trees):**
+     Patch `0003-adevtool-tokay-carplay-hooks.patch` wires the hooks into the persistent adevtool config for `tokay`, so they survive regeneration. Run:
+     ```bash
+     source build/envsetup.sh
+     adevtool generate-all -d tokay
+     ```
+     The generated `vendor/google_devices/tokay/tokay.mk` and `BoardConfig.mk` will inherit `vendor/pixel_bt_ext`. Do not edit those generated makefiles directly, because adevtool overwrites them.
+
    - **Standard AOSP / LineageOS:**
      - In `device/google/bluejay/aosp_bluejay.mk`, `device/google/tegu/aosp_tegu.mk`, or `device/google/caimito/aosp_tokay.mk`:
        ```makefile
@@ -207,26 +218,13 @@ pixel-carplay-watch-bt/
        -include vendor/pixel_bt_ext/sepolicy_board.mk
        ```
 
-   - **GrapheneOS (adevtool device trees):**
-     - In `vendor/google_devices/bluejay/bluejay.mk`, `vendor/google_devices/tegu/tegu.mk`, or `vendor/google_devices/tokay/tokay.mk`:
-       ```makefile
-       $(call inherit-product-if-exists, vendor/pixel_bt_ext/pixel_bt_ext.mk)
-       ```
-     - In `vendor/google_devices/bluejay/BoardConfig.mk`, `vendor/google_devices/tegu/BoardConfig.mk`, or `vendor/google_devices/tokay/BoardConfig.mk`:
-       ```makefile
-       -include vendor/pixel_bt_ext/sepolicy_board.mk
-       ```
-
    > **Opt-out:** Pass `PIXEL_BT_EXT=false` to build a stock Bluetooth image without reverting patches.
 
-4. **Build and run the host ASan unit tests:**
+4. **Build and run the host unit tests:**
    ```bash
    cd /path/to/aosp
    source build/envsetup.sh
-   # Example AOSP targets: aosp_bluejay-... (6a), aosp_tegu-... (9a)
-   #                       or aosp_tokay-trunk_staging-userdebug (Pixel 9 tokay)
-   # GrapheneOS uses targets such as tokay-cur-userdebug
-   lunch aosp_bluejay-trunk_staging-userdebug
+   lunch tokay-cur-userdebug   # GrapheneOS Pixel 9; userdebug is useful for bring-up
 
    # 13 HciBackendMux unit tests (ASan-enabled on Linux host)
    m bluetooth_test_gd_unit
@@ -237,6 +235,9 @@ pixel-carplay-watch-bt/
    m bt_host_test_bta_scn
    out/host/linux-x86/nativetest64/bt_host_test_bta_scn/bt_host_test_bta_scn64 \
      --gtest_filter="BtaRfcommScnTest*"
+
+   # Compile the modified Bluetooth APEX and SettingsProvider
+   m com.android.bt SettingsProvider
    ```
    Or via `atest`:
    ```bash
