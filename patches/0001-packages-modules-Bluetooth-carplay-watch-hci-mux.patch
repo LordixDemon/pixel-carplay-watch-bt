@@ -1,50 +1,8 @@
-From de6a616f494d00f6a4a4e34043a6051a4f5ee53b Mon Sep 17 00:00:00 2001
-From: Author <dev@users.noreply.github.com>
-Date: Tue, 8 Dec 2026 12:00:00 +0000
-Subject: [PATCH] Bluetooth: add native Wireless CarPlay iAP2 and Apple Watch
- HCI mux
-
-Support simultaneous Wireless CarPlay (iAP2 over RFCOMM SCN 19) and
-Apple Watch BLE transport over a single built-in Bluetooth controller
-without root or disabling any standard Android Bluetooth profiles:
-
-- Reserve RFCOMM SCN 19 for iAP2 (00000000-deca-fade-deca-deafdecacafe),
-  relocate PBAP to SCN 18, and exclude SCN 18/19 from dynamic allocation
-- Prioritize CarPlay/iAP2 UUIDs in SDP Public Browse Group (0x1002)
-- Provide Android 14/15 BluetoothSocket compatibility constructor and
-  hiddenapi entries for fixed-SCN RFCOMM listeners
-- Add on-demand / boot discoverability policy gated on ro.bluetooth.carplay_ext
-  and persist.bluetooth.carplay_disc for authorized CarPlay callers
-- Add HciBackendMux (in-ROM HCI connection-handle multiplexer with LE ACL
-  buffer partitioning, serialized command scheduler, random address & scan
-  coexistence, and 13 host unit tests) exposed via shared H4 socket UUIDs
-  and gated on ro.bluetooth.hci_mux + BLUETOOTH_CONNECT/BLUETOOTH_SCAN
-  + caller package allowlist
----
- .../bluetooth/btservice/AdapterService.java   |  161 +-
- .../BluetoothSocketManagerBinder.java         |   53 +
- apex/hiddenapi/hiddenapi-unsupported.txt      |   12 +
- .../android/bluetooth/BluetoothSocket.java    |  109 +-
- system/bta/rfcomm/bta_rfcomm_scn.cc           |   15 +-
- system/btif/src/btif_sock.cc                  |   28 +
- system/btif/src/btif_sock_sdp.cc              |   45 +-
- system/gd/Android.bp                          |    2 +
- system/gd/hal/hci_backend_mux.cc              | 2374 +++++++++++++++++
- system/gd/hal/hci_backend_mux.h               |  277 ++
- system/gd/hal/hci_backend_mux_test.cc         | 1171 ++++++++
- system/gd/hal/hci_hal_impl_android.cc         |   11 +
- system/gd/hal/hci_hal_impl_android.h          |    2 +
- system/stack/sdp/sdp_server.cc                |   58 +-
- 14 files changed, 4262 insertions(+), 56 deletions(-)
- create mode 100644 system/gd/hal/hci_backend_mux.cc
- create mode 100644 system/gd/hal/hci_backend_mux.h
- create mode 100644 system/gd/hal/hci_backend_mux_test.cc
-
 diff --git a/android/app/src/com/android/bluetooth/btservice/AdapterService.java b/android/app/src/com/android/bluetooth/btservice/AdapterService.java
-index 8ac1bbf215..e48c250d9c 100644
+index 6629bdb..a5c0d63 100644
 --- a/android/app/src/com/android/bluetooth/btservice/AdapterService.java
 +++ b/android/app/src/com/android/bluetooth/btservice/AdapterService.java
-@@ -111,6 +111,7 @@ import android.os.Handler;
+@@ -107,6 +107,7 @@ import android.os.Handler;
  import android.os.IBinder;
  import android.os.Looper;
  import android.os.Message;
@@ -52,16 +10,16 @@ index 8ac1bbf215..e48c250d9c 100644
  import android.os.ParcelUuid;
  import android.os.Parcelable;
  import android.os.PowerManager;
-@@ -658,7 +659,7 @@ public class AdapterService extends Service {
+@@ -613,7 +614,7 @@ public class AdapterService extends Service {
+                     if (!(profile.getProfileId() == BluetoothProfile.GATT
                                      && !Flags.onlyStartScanDuringBleOn())
-                             && mRegisteredProfiles.size() == Config.getSupportedProfiles().length
-                             && mRegisteredProfiles.size() == mRunningProfiles.size()) {
+                             && mProfileManager.areAllSupportedProfilesRegisteredAndRunning()) {
 -                        setScanMode(SCAN_MODE_CONNECTABLE, "processProfileServiceStateChanged");
 +                        setInitialScanModeForBrEdr("processProfileServiceStateChanged");
                          refreshBondedDeviceUuids();
                          mNativeInterface.getAdapterProperty(
                                  AbstractionLayer.BT_PROPERTY_DYNAMIC_AUDIO_BUFFER);
-@@ -1329,7 +1330,7 @@ public class AdapterService extends Service {
+@@ -1138,7 +1139,7 @@ public class AdapterService extends Service {
              // Scanning is always supported, started separately, and is not a profile service.
              // This will check other profile services.
              if (supportedProfiles.length == 0) {
@@ -70,7 +28,7 @@ index 8ac1bbf215..e48c250d9c 100644
                  refreshBondedDeviceUuids();
                  mAdapterState.sendMessage(AdapterState.BREDR_STARTED);
              } else {
-@@ -1340,7 +1341,7 @@ public class AdapterService extends Service {
+@@ -1149,7 +1150,7 @@ public class AdapterService extends Service {
              // just move on to BREDR_STARTED. Note that configuring GATT to NOT supported will cause
              // adapter initialization failures
              if (supportedProfiles.length == 1 && supportedProfiles[0] == BluetoothProfile.GATT) {
@@ -79,7 +37,7 @@ index 8ac1bbf215..e48c250d9c 100644
                  refreshBondedDeviceUuids();
                  mAdapterState.sendMessage(AdapterState.BREDR_STARTED);
              } else {
-@@ -1608,6 +1609,8 @@ public class AdapterService extends Service {
+@@ -1367,6 +1368,8 @@ public class AdapterService extends Service {
          mSdpManager.ifPresent(SdpManager::cleanup);
          mSdpManager = Optional.empty();
  
@@ -88,7 +46,7 @@ index 8ac1bbf215..e48c250d9c 100644
          if (mNativeAvailable) {
              Log.d(TAG, "cleanup(): Cleaning up adapter native");
              mNativeInterface.cleanup();
-@@ -4223,6 +4226,158 @@ public class AdapterService extends Service {
+@@ -3826,6 +3829,158 @@ public class AdapterService extends Service {
          }
      }
  
@@ -132,7 +90,7 @@ index 8ac1bbf215..e48c250d9c 100644
 +                mNativeInterface.createSocketChannel(
 +                        BluetoothSocket.TYPE_RFCOMM,
 +                        null,
-+                        Utils.uuidToByteArray(BT_EXT_SHARED_HCI_CLOSE_UUID),
++                        Util.uuidToByteArray(BT_EXT_SHARED_HCI_CLOSE_UUID),
 +                        0,
 +                        0,
 +                        android.os.Process.myUid(),
@@ -248,10 +206,10 @@ index 8ac1bbf215..e48c250d9c 100644
          return mScanMode;
      }
 diff --git a/android/app/src/com/android/bluetooth/btservice/BluetoothSocketManagerBinder.java b/android/app/src/com/android/bluetooth/btservice/BluetoothSocketManagerBinder.java
-index ae8deb6b69..29fd75868d 100644
+index 6c1e081..2ad9210 100644
 --- a/android/app/src/com/android/bluetooth/btservice/BluetoothSocketManagerBinder.java
 +++ b/android/app/src/com/android/bluetooth/btservice/BluetoothSocketManagerBinder.java
-@@ -27,6 +27,7 @@ import android.content.AttributionSource;
+@@ -28,6 +28,7 @@ import android.content.AttributionSource;
  import android.os.Binder;
  import android.os.ParcelFileDescriptor;
  import android.os.ParcelUuid;
@@ -259,9 +217,9 @@ index ae8deb6b69..29fd75868d 100644
  import android.util.Log;
  
  import com.android.bluetooth.BluetoothStatsLog;
-@@ -208,6 +209,50 @@ class BluetoothSocketManagerBinder extends IBluetoothSocketManager.Stub {
-                         + ", from "
-                         + Util.getUidPidString());
+@@ -184,6 +185,50 @@ class BluetoothSocketManagerBinder extends IBluetoothSocketManager.Stub {
+                         + (", uuid=" + uuid + ", port=" + port)
+                         + (", from " + Util.getUidPidString()));
  
 +        if (type == BluetoothSocket.TYPE_RFCOMM
 +                && AdapterService.BT_EXT_SHARED_HCI_CLOSE_UUID.equals(uuid)) {
@@ -271,7 +229,7 @@ index ae8deb6b69..29fd75868d 100644
 +        if (type == BluetoothSocket.TYPE_RFCOMM
 +                && AdapterService.BT_EXT_SHARED_HCI_UUID.equals(uuid)
 +                && SystemProperties.getBoolean("ro.bluetooth.hci_mux", false)) {
-+            if (!Util.enforceScanPermissionForDataDelivery(
++            if (!PermissionUtil.enforceScanForDataDelivery(
 +                    mService, source, TAG, "openExtHci")) {
 +                throw new SecurityException("BLUETOOTH_SCAN required for HCI channel");
 +            }
@@ -288,7 +246,7 @@ index ae8deb6b69..29fd75868d 100644
 +                            .createSocketChannel(
 +                                    type,
 +                                    serviceName,
-+                                    Utils.uuidToByteArray(uuid),
++                                    Util.uuidToByteArray(uuid),
 +                                    port,
 +                                    flag,
 +                                    callingUid,
@@ -310,9 +268,9 @@ index ae8deb6b69..29fd75868d 100644
          return marshalFd(
                  mService.getNative()
                          .createSocketChannel(
-@@ -278,6 +323,14 @@ class BluetoothSocketManagerBinder extends IBluetoothSocketManager.Stub {
-                         + ", maximumPacketSize="
-                         + maximumPacketSize);
+@@ -237,6 +282,14 @@ class BluetoothSocketManagerBinder extends IBluetoothSocketManager.Stub {
+                         + (", hubId=" + hubId + ", endpointId=" + endpointId)
+                         + (", maximumPacketSize=" + maximumPacketSize));
  
 +        if (type == BluetoothSocket.TYPE_RFCOMM
 +                && (AdapterService.BT_EXT_SHARED_HCI_CLOSE_UUID.equals(uuid)
@@ -326,7 +284,7 @@ index ae8deb6b69..29fd75868d 100644
                  mService.getNative()
                          .createSocketChannel(
 diff --git a/apex/hiddenapi/hiddenapi-unsupported.txt b/apex/hiddenapi/hiddenapi-unsupported.txt
-index 8b349afe97..b0353cedea 100644
+index 8b349af..b0353ce 100644
 --- a/apex/hiddenapi/hiddenapi-unsupported.txt
 +++ b/apex/hiddenapi/hiddenapi-unsupported.txt
 @@ -1,4 +1,13 @@
@@ -352,10 +310,10 @@ index 8b349afe97..b0353cedea 100644
 +Landroid/bluetooth/IBluetoothSocketManager;->createSocketChannel(ILjava/lang/String;Landroid/os/ParcelUuid;IILandroid/content/AttributionSource;)Landroid/os/ParcelFileDescriptor;
  Landroid/bluetooth/IBluetoothStateChangeCallback$Stub;-><init>()V
 diff --git a/framework/java/android/bluetooth/BluetoothSocket.java b/framework/java/android/bluetooth/BluetoothSocket.java
-index 8c90150b11..ea1408cdd5 100644
+index 77a3031..254b922 100644
 --- a/framework/java/android/bluetooth/BluetoothSocket.java
 +++ b/framework/java/android/bluetooth/BluetoothSocket.java
-@@ -205,6 +205,39 @@ public final class BluetoothSocket implements Closeable {
+@@ -207,6 +207,39 @@ public final class BluetoothSocket implements Closeable {
      /** prevents all native calls after destroyNative() */
      private volatile SocketState mSocketState;
  
@@ -395,7 +353,7 @@ index 8c90150b11..ea1408cdd5 100644
      /**
       * Construct a BluetoothSocket.
       *
-@@ -290,33 +323,21 @@ public final class BluetoothSocket implements Closeable {
+@@ -292,29 +325,21 @@ public final class BluetoothSocket implements Closeable {
              long hubId,
              long endpointId,
              int maximumPacketSize) {
@@ -405,11 +363,7 @@ index 8c90150b11..ea1408cdd5 100644
 -        if (VDBG) Log.d(TAG, "Creating new BluetoothSocket of type: " + type);
 -        mRemoteDevice = Optional.empty(); // Only when this is for BluetoothServerSocket
 -
--        if (uuid != null) {
--            mUuid = uuid;
--        } else {
--            mUuid = new ParcelUuid(new UUID(0, 0));
--        }
+-        mUuid = requireNonNullElseGet(uuid, () -> new ParcelUuid(new UUID(0, 0)));
 -        mAuth = auth;
 -        mAuthPitm = pitm;
 -        mMin16DigitPin = min16DigitPin;
@@ -444,7 +398,7 @@ index 8c90150b11..ea1408cdd5 100644
      }
  
      /**
-@@ -411,11 +432,43 @@ public final class BluetoothSocket implements Closeable {
+@@ -409,11 +434,43 @@ public final class BluetoothSocket implements Closeable {
              long hubId,
              long endpointId,
              int maximumPacketSize) {
@@ -490,17 +444,18 @@ index 8c90150b11..ea1408cdd5 100644
          if (uuid != null) {
              mUuid = uuid;
 diff --git a/system/bta/rfcomm/bta_rfcomm_scn.cc b/system/bta/rfcomm/bta_rfcomm_scn.cc
-index 8ebc9b6c5d..55dc0b9cd0 100644
+index 35cf86a..e6e467a 100644
 --- a/system/bta/rfcomm/bta_rfcomm_scn.cc
 +++ b/system/bta/rfcomm/bta_rfcomm_scn.cc
-@@ -24,12 +24,23 @@
+@@ -19,6 +19,7 @@
+ #define LOG_TAG "bta"
+ 
+ #include <bluetooth/log.h>
++#include <bluetooth/sysprop.h>
+ #include <com_android_bluetooth_flags.h>
+ 
  #include <cstdint>
- 
- #include "bta/jv/bta_jv_int.h"      // tBTA_JV_CB
-+#include "osi/include/properties.h"
- #include "stack/include/rfcdefs.h"  // RFCOMM_MAX_SCN
- 
- using namespace bluetooth;
+@@ -30,6 +31,16 @@ using namespace bluetooth;
  
  extern BtaJvCb bta_jv_cb;
  
@@ -510,7 +465,7 @@ index 8ebc9b6c5d..55dc0b9cd0 100644
 +
 +bool should_skip_dynamic_scn_index(uint8_t index) {
 +  return (index == kBtExtIap2ReservedScnIndex || index == kBtExtPbapRelocatedScnIndex) &&
-+         osi_property_get_bool("ro.bluetooth.carplay_ext", false);
++         bluetooth::os::GetSystemPropertyBool("ro.bluetooth.carplay_ext", false);
 +}
 +}  // namespace
 +
@@ -528,27 +483,29 @@ index 8ebc9b6c5d..55dc0b9cd0 100644
        log::debug("Allocating scn: {}", i + 1);
 @@ -58,7 +69,7 @@ uint8_t BTA_AllocateSCN(void) {
    // If there's no empty SCN from scn_search_index to RFCOMM_MAX_SCN
-   // Start from index 1 because index 0 (scn 1) is reserved for HFP
-   for (uint8_t i = 1; i < bta_jv_cb.scn_search_index; ++i) {
+   uint8_t start_index = com_android_bluetooth_flags_rfcomm_allow_scn_1_allocation() ? 0 : 1;
+   for (uint8_t i = start_index; i < bta_jv_cb.scn_search_index; ++i) {
 -    if (!bta_jv_cb.scn_in_use[i]) {
 +    if (!bta_jv_cb.scn_in_use[i] && !should_skip_dynamic_scn_index(i)) {
        bta_jv_cb.scn_in_use[i] = true;
        bta_jv_cb.scn_search_index = (i + 1);
        log::debug("Allocating scn: {}", i + 1);
 diff --git a/system/btif/src/btif_sock.cc b/system/btif/src/btif_sock.cc
-index a99bd67b1a..d387942669 100644
+index 578640f..7454ce0 100644
 --- a/system/btif/src/btif_sock.cc
 +++ b/system/btif/src/btif_sock.cc
-@@ -19,6 +19,8 @@
+@@ -19,15 +19,18 @@
  #define LOG_TAG "bt_btif_sock"
  
  #include "btif/include/btif_sock.h"
 +#include "gd/hal/hci_backend_mux.h"
-+#include "osi/include/properties.h"
  
  #include <base/functional/callback.h>
  #include <bluetooth/log.h>
-@@ -28,6 +30,7 @@
+ #include <bluetooth/metrics/bluetooth_event.h>
++#include <bluetooth/sysprop.h>
+ #include <bluetooth/types/address.h>
+ #include <bluetooth/types/uuid.h>
  #include <com_android_bluetooth_flags.h>
  #include <hardware/bluetooth.h>
  #include <hardware/bt_sock.h>
@@ -564,7 +521,7 @@ index a99bd67b1a..d387942669 100644
 +  static constexpr Uuid kBtExtSharedHciCloseUuid("d5a10001-5741-5443-4848-434900000002");
 +  if (type == BTSOCK_RFCOMM && service_uuid != nullptr &&
 +      *service_uuid == kBtExtSharedHciCloseUuid &&
-+      osi_property_get_bool("ro.bluetooth.hci_mux", false)) {
++      bluetooth::os::GetSystemPropertyBool("ro.bluetooth.hci_mux", false)) {
 +    if (app_uid != static_cast<int>(getuid())) {
 +      log::warn("bt_hci_ext: rejected close request from non-bluetooth app_uid={}",
 +                app_uid);
@@ -576,7 +533,7 @@ index a99bd67b1a..d387942669 100644
 +  }
 +  if (type == BTSOCK_RFCOMM && service_uuid != nullptr &&
 +      *service_uuid == kBtExtSharedHciUuid &&
-+      osi_property_get_bool("ro.bluetooth.hci_mux", false)) {
++      bluetooth::os::GetSystemPropertyBool("ro.bluetooth.hci_mux", false)) {
 +    if (bluetooth::hal::HciBackendMux::OpenActiveClientFd(sock_fd)) {
 +      log::info("bt_hci_ext: opened shared H4 fd for app_uid={}", app_uid);
 +      return BtifStatus(SUCCESS);
@@ -589,17 +546,17 @@ index a99bd67b1a..d387942669 100644
            "Attempting listen for socket connections for device: {}, type: {}, "
            "channel: {}, app_uid: {}, data_path: {}, hub_id: {}, endpoint_id: {}, "
 diff --git a/system/btif/src/btif_sock_sdp.cc b/system/btif/src/btif_sock_sdp.cc
-index 7815368b1a..cb4d238baa 100644
+index be66794..06abb65 100644
 --- a/system/btif/src/btif_sock_sdp.cc
 +++ b/system/btif/src/btif_sock_sdp.cc
-@@ -29,6 +29,7 @@
- #include "bta/pb/bta_pbs_int.h"
- #include "bta/sys/bta_sys.h"
- #include "internal_include/bt_target.h"
-+#include "osi/include/properties.h"
- #include "stack/include/bt_types.h"
- #include "stack/include/bt_uuid16.h"
- #include "stack/include/sdp_api.h"
+@@ -21,6 +21,7 @@
+ #include "btif/include/btif_sock_sdp.h"
+ 
+ #include <bluetooth/log.h>
++#include <bluetooth/sysprop.h>
+ #include <bluetooth/types/uuid.h>
+ 
+ #include "bta/include/bta_jv_api.h"
 @@ -78,7 +79,20 @@ static const tBTA_OP_FMT bta_ops_obj_fmt[OBEX_PUSH_NUM_FORMATS] = {
  #endif
  
@@ -612,7 +569,7 @@ index 7815368b1a..cb4d238baa 100644
 +static constexpr Uuid UUID_IAP2_PHONE_CAFE("00000000-deca-fade-deca-deafdecacafe");
 +
 +static bool is_bt_ext_enabled() {
-+  return osi_property_get_bool("ro.bluetooth.carplay_ext", false);
++  return bluetooth::os::GetSystemPropertyBool("ro.bluetooth.carplay_ext", false);
 +}
 +
 +static int get_pbap_reserved_scn() {
@@ -621,7 +578,7 @@ index 7815368b1a..cb4d238baa 100644
  
  #define UUID_MAX_LENGTH 16
  
-@@ -441,10 +455,11 @@ static int add_rfc_sdp_by_uuid(const char* name, const Uuid& uuid, const int cha
+@@ -431,10 +445,11 @@ static int add_rfc_sdp_by_uuid(const char* name, const Uuid& uuid, const int cha
  }
  
  bool is_reserved_rfc_channel(const int channel) {
@@ -637,7 +594,7 @@ index 7815368b1a..cb4d238baa 100644
    }
  
    return false;
-@@ -452,9 +467,11 @@ bool is_reserved_rfc_channel(const int channel) {
+@@ -442,9 +457,11 @@ bool is_reserved_rfc_channel(const int channel) {
  
  int get_reserved_rfc_channel(const bluetooth::Uuid& uuid) {
    if (uuid == UUID_PBAP_PSE) {
@@ -650,7 +607,7 @@ index 7815368b1a..cb4d238baa 100644
    }
  
    return -1;
-@@ -465,18 +482,12 @@ int get_reserved_rfc_channel(const bluetooth::Uuid& uuid) {
+@@ -455,18 +472,12 @@ int get_reserved_rfc_channel(const bluetooth::Uuid& uuid) {
  // upon the |channel| passed in.
  int add_rfc_sdp_rec(const char* name, Uuid uuid, const int channel) {
    if (uuid.IsEmpty()) {
@@ -676,10 +633,10 @@ index 7815368b1a..cb4d238baa 100644
    }
  
 diff --git a/system/gd/Android.bp b/system/gd/Android.bp
-index 12338c2a8a..cb201f1850 100644
+index 16b99a0..cc7826e 100644
 --- a/system/gd/Android.bp
 +++ b/system/gd/Android.bp
-@@ -94,6 +94,7 @@ cc_defaults {
+@@ -95,6 +95,7 @@ cc_defaults {
          "common/stop_watch.cc",
          "common/utils.cc",
          "common/watchdog.cc",
@@ -687,7 +644,7 @@ index 12338c2a8a..cb201f1850 100644
          "hal/link_clocker.cc",
          "hal/snoop_logger.cc",
          "hal/snoop_logger_file.cc",
-@@ -475,6 +476,7 @@ cc_test {
+@@ -474,6 +475,7 @@ cc_test {
          "common/sync_map_count_test.cc",
          "common/watchdog_test.cc",
          "crypto_toolbox/crypto_toolbox_test.cc",
@@ -697,7 +654,7 @@ index 12338c2a8a..cb201f1850 100644
          "hal/snoop_logger_socket_thread_test.cc",
 diff --git a/system/gd/hal/hci_backend_mux.cc b/system/gd/hal/hci_backend_mux.cc
 new file mode 100644
-index 0000000000..81bae4862c
+index 0000000..81bae48
 --- /dev/null
 +++ b/system/gd/hal/hci_backend_mux.cc
 @@ -0,0 +1,2374 @@
@@ -3077,7 +3034,7 @@ index 0000000000..81bae4862c
 +}  // namespace bluetooth::hal
 diff --git a/system/gd/hal/hci_backend_mux.h b/system/gd/hal/hci_backend_mux.h
 new file mode 100644
-index 0000000000..c91f25cea4
+index 0000000..c91f25c
 --- /dev/null
 +++ b/system/gd/hal/hci_backend_mux.h
 @@ -0,0 +1,277 @@
@@ -3360,7 +3317,7 @@ index 0000000000..c91f25cea4
 +}  // namespace bluetooth::hal
 diff --git a/system/gd/hal/hci_backend_mux_test.cc b/system/gd/hal/hci_backend_mux_test.cc
 new file mode 100644
-index 0000000000..cb2796b28f
+index 0000000..cb2796b
 --- /dev/null
 +++ b/system/gd/hal/hci_backend_mux_test.cc
 @@ -0,0 +1,1171 @@
@@ -4536,7 +4493,7 @@ index 0000000000..cb2796b28f
 +}  // namespace
 +}  // namespace bluetooth::hal
 diff --git a/system/gd/hal/hci_hal_impl_android.cc b/system/gd/hal/hci_hal_impl_android.cc
-index 998fbbc385..e2c4df0821 100644
+index 3efb6e2..44876e7 100644
 --- a/system/gd/hal/hci_hal_impl_android.cc
 +++ b/system/gd/hal/hci_hal_impl_android.cc
 @@ -27,6 +27,7 @@
@@ -4547,7 +4504,7 @@ index 998fbbc385..e2c4df0821 100644
  #include "hal/hci_hal.h"
  #include "hal/link_clocker.h"
  #include "hal/snoop_logger.h"
-@@ -219,6 +220,12 @@ HciHalImpl::HciHalImpl(os::Handler* handler, LinkClocker& link_clocker, SnoopLog
+@@ -215,6 +216,12 @@ HciHalImpl::HciHalImpl(os::Handler* handler, LinkClocker& link_clocker, SnoopLog
  
    log::assert_that(backend_ != nullptr, "No backend available");
  
@@ -4560,7 +4517,7 @@ index 998fbbc385..e2c4df0821 100644
    callbacks_ = std::make_shared<HciCallbacksImpl>(btsnoop_logger_, link_clocker_);
  
    backend_->initialize(callbacks_);
-@@ -227,6 +234,10 @@ HciHalImpl::HciHalImpl(os::Handler* handler, LinkClocker& link_clocker, SnoopLog
+@@ -223,6 +230,10 @@ HciHalImpl::HciHalImpl(os::Handler* handler, LinkClocker& link_clocker, SnoopLog
  }
  
  HciHalImpl::~HciHalImpl() {
@@ -4572,7 +4529,7 @@ index 998fbbc385..e2c4df0821 100644
    callbacks_.reset();
    btsnoop_logger_ = nullptr;
 diff --git a/system/gd/hal/hci_hal_impl_android.h b/system/gd/hal/hci_hal_impl_android.h
-index a48c59dc71..6f88b7f824 100644
+index a48c59d..6f88b7f 100644
 --- a/system/gd/hal/hci_hal_impl_android.h
 +++ b/system/gd/hal/hci_hal_impl_android.h
 @@ -22,6 +22,7 @@
@@ -4592,10 +4549,10 @@ index a48c59dc71..6f88b7f824 100644
    LinkClocker& link_clocker_;
    SnoopLogger* btsnoop_logger_ = nullptr;
 diff --git a/system/stack/sdp/sdp_server.cc b/system/stack/sdp/sdp_server.cc
-index a0ffa83516..4f9f1faa52 100644
+index c3d3c08..f6c064c 100644
 --- a/system/stack/sdp/sdp_server.cc
 +++ b/system/stack/sdp/sdp_server.cc
-@@ -159,6 +159,33 @@ static void hfp_fallback(bool& is_hfp_fallback, const tSDP_ATTRIBUTE* p_attr) {
+@@ -161,6 +161,33 @@ static void hfp_fallback(bool& is_hfp_fallback, const tSDP_ATTRIBUTE* p_attr) {
   * Returns          void
   *
   ******************************************************************************/
@@ -4629,13 +4586,13 @@ index a0ffa83516..4f9f1faa52 100644
  static void process_service_search(tCONN_CB* p_ccb, uint16_t trans_num, uint16_t param_len,
                                     uint8_t* p_req, uint8_t* p_req_end) {
    uint16_t max_replies, cur_handles, rem_handles, cont_offset;
-@@ -190,13 +217,32 @@ static void process_service_search(tCONN_CB* p_ccb, uint16_t trans_num, uint16_t
+@@ -192,13 +219,32 @@ static void process_service_search(tCONN_CB* p_ccb, uint16_t trans_num, uint16_t
    }
  
-   /* Get a list of handles that match the UUIDs given to us */
+   // Get a list of handles that match the UUIDs given to us
 -  for (num_rsp_handles = 0; num_rsp_handles < max_replies;) {
 -    p_rec = sdp_db_service_search(p_rec, &uid_seq);
-+  if (osi_property_get_bool("ro.bluetooth.carplay_ext", false)) {
++  if (bluetooth::os::GetSystemPropertyBool("ro.bluetooth.carplay_ext", false)) {
 +    uint32_t normal_handles[SDP_MAX_RECORDS] = {0};
 +    uint16_t num_normal_handles = 0;
 +    num_rsp_handles = 0;
